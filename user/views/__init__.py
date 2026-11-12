@@ -48,19 +48,6 @@ from user.views.admin import (
     admin_user_profile_sections,
     admin_user_section_image_detail,
 )
-from user.views.family import (
-    add_family_member,
-    edit_family_relationship,
-    get_family_tree,
-    list_family_members,
-    list_family_requests,
-    list_sent_family_requests,
-    list_suggestions,
-    mark_member_deceased,
-    respond_to_family_request,
-    respond_to_suggestion,
-    revoke_family_relationship,
-)
 
 __all__ = [
     # auth
@@ -105,18 +92,5 @@ __all__ = [
     "admin_user_profile_section_detail",
     "admin_user_profile_sections",
     "admin_user_section_image_detail",
-    
-    # family
-    "add_family_member",
-    "edit_family_relationship",
-    "get_family_tree",
-    "list_family_members",
-    "list_family_requests",
-    "list_sent_family_requests",
-    "list_suggestions",
-    "mark_member_deceased",
-    "respond_to_family_request",
-    "respond_to_suggestion",
-    "revoke_family_relationship",
 ]
 

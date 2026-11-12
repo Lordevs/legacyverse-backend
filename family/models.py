@@ -1,0 +1,151 @@
+"""
+Family tree data model.
+
+The tree is built from two things only:
+
+* ``Person``  - anyone in a tree. Registered members have ``user`` set; deceased relatives and
+  relatives without an account are plain people (``user`` is null). A person invited by email
+  keeps that email until they sign up, then the account is attached to the same person.
+* ``Family``  - a family unit: up to two partners and their children (``FamilyChild``).
+  Parents, children, partners and siblings are all derived from family units:
+  a person's parents are the partners of the family they are a child of, and their siblings
+  are the other children of that family. Siblings whose parents are unknown share a family
+  with no partners.
+"""
+import uuid
+
+from django.conf import settings
+from django.db import models
+from django.db.models import Q
+
+
+class Person(models.Model):
+    GENDER_CHOICES = [
+        ("male", "Male"),
+        ("female", "Female"),
+        ("other", "Other"),
+        ("unknown", "Unknown"),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.OneToOneField(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="person",
+        help_text="Set when this person has a LegacyVerse account.",
+    )
+    # Details for people without an account. Members' details come from their profile.
+    fullname = models.CharField(max_length=255)
+    gender = models.CharField(max_length=10, choices=GENDER_CHOICES, default="unknown")
+    date_of_birth = models.DateField(null=True, blank=True)
+    is_deceased = models.BooleanField(default=False)
+    date_of_death = models.DateField(null=True, blank=True)
+    photo = models.ImageField(upload_to="family_people/", null=True, blank=True)
+    email = models.EmailField(
+        null=True, blank=True, help_text="Invite address for a living relative without an account."
+    )
+
+    # Story for people without an account; only the person who added them writes it.
+    story = models.TextField(blank=True, max_length=50000)
+    story_updated_at = models.DateTimeField(null=True, blank=True)
+
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="family_people_added",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        indexes = [models.Index(fields=["email"])]
+
+    def __str__(self):
+        return self.display_name
+
+    @property
+    def has_account(self):
+        return self.user_id is not None
+
+    @property
+    def display_name(self):
+        return self.user.fullname if self.user_id else self.fullname
+
+
+class Family(models.Model):
+    UNION_TYPES = [
+        ("married", "Married"),
+        ("partners", "Partners"),
+        ("unknown", "Unknown"),
+    ]
+    UNION_STATUSES = [
+        ("current", "Current"),
+        ("divorced", "Divorced"),
+        ("separated", "Separated"),
+        ("widowed", "Widowed"),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    partner1 = models.ForeignKey(
+        Person, on_delete=models.SET_NULL, null=True, blank=True, related_name="families_as_partner1"
+    )
+    partner2 = models.ForeignKey(
+        Person, on_delete=models.SET_NULL, null=True, blank=True, related_name="families_as_partner2"
+    )
+    union_type = models.CharField(max_length=10, choices=UNION_TYPES, default="married")
+    union_status = models.CharField(max_length=10, choices=UNION_STATUSES, default="current")
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name_plural = "families"
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(partner1__isnull=True) | Q(partner2__isnull=True) | ~Q(partner1=models.F("partner2")),
+                name="family_distinct_partners",
+            )
+        ]
+
+    @property
+    def partner_ids(self):
+        return [pid for pid in (self.partner1_id, self.partner2_id) if pid]
+
+    def __str__(self):
+        names = " & ".join(p.display_name for p in (self.partner1, self.partner2) if p) or "Unknown parents"
+        return f"Family of {names}"
+
+
+class FamilyChild(models.Model):
+    LINEAGES = [
+        ("biological", "Biological"),
+        ("adopted", "Adopted"),
+        ("step", "Step"),
+        ("foster", "Foster"),
+    ]
+
+    family = models.ForeignKey(Family, on_delete=models.CASCADE, related_name="children")
+    person = models.ForeignKey(Person, on_delete=models.CASCADE, related_name="child_of")
+    lineage = models.CharField(max_length=12, choices=LINEAGES, default="biological")
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["family", "person"], name="family_child_unique"),
+            # A person has at most one birth family.
+            models.UniqueConstraint(
+                fields=["person"], condition=Q(lineage="biological"), name="family_child_one_birth_family"
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.person} ({self.lineage}) in {self.family}"

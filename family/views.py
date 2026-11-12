@@ -1,0 +1,341 @@
+"""
+Family tree API. Everything is scoped to the requester's connected tree: you can see and change
+anyone you are connected to through family units, and nobody else.
+"""
+import logging
+
+from django.db import IntegrityError, transaction
+from django.utils import timezone
+from drf_spectacular.utils import extend_schema
+from rest_framework import permissions, status
+from rest_framework.decorators import api_view, parser_classes, permission_classes
+from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
+from rest_framework.response import Response
+
+from user.email_utils import send_family_invitation_email
+
+from . import services
+from .models import Family, FamilyChild, Person
+from .serializers import (
+    AddRelativeSerializer,
+    EditChildSerializer,
+    EditFamilySerializer,
+    EditPersonSerializer,
+    LinkAccountSerializer,
+    StorySerializer,
+)
+from .services import FamilyError
+
+logger = logging.getLogger(__name__)
+PARSERS = [JSONParser, MultiPartParser, FormParser]
+
+
+def _error(exc):
+    return Response({"error": exc.message, "code": exc.code, **exc.extra}, status=exc.status)
+
+
+def _photo_url(request, image):
+    if not image:
+        return None
+    try:
+        return request.build_absolute_uri(image.url)
+    except ValueError:
+        return None
+
+
+def _serialize_person(request, person, relation, with_story=False):
+    viewer = request.user
+    details = services.person_details(person)
+    perms = services.permissions_for(viewer, person)
+    data = {
+        "id": str(person.id),
+        "name": details["name"],
+        "gender": details["gender"],
+        "birth_date": details["birth_date"],
+        "is_deceased": details["is_deceased"],
+        "death_date": details["death_date"],
+        "photo": _photo_url(request, details["photo"]),
+        "account": (
+            {"user_id": str(person.user_id), "username": person.user.username} if person.user_id else None
+        ),
+        "invite": {"status": "invited"} if (not person.user_id and person.email) else None,
+        "email": person.email if (perms["edit"] and not person.user_id) else None,
+        "story": {
+            "has_story": bool(person.story.strip()),
+            "updated_at": person.story_updated_at,
+        },
+        "added_by": (
+            {"user_id": str(person.created_by_id), "name": person.created_by.fullname}
+            if person.created_by_id and person.created_by_id != person.user_id
+            else None
+        ),
+        "relation_to_viewer": relation["label"] if relation else None,
+        "generation": relation["generation"] if relation else None,
+        "permissions": perms,
+    }
+    if with_story:
+        data["story"]["text"] = person.story
+    return data
+
+
+def _serialize_family(family, rows):
+    return {
+        "id": str(family.id),
+        "partners": [str(pid) for pid in family.partner_ids],
+        "union": {"type": family.union_type, "status": family.union_status},
+        "children": [
+            {"person_id": str(fc.person_id), "lineage": fc.lineage}
+            for fc in sorted(rows, key=lambda r: r.created_at)
+        ],
+    }
+
+
+def tree_payload(request):
+    me = services.ensure_person(request.user)
+    tree = services.load_tree(me)
+    relations = services.relations_from(tree, me.id)
+    return {
+        "viewer_person_id": str(me.id),
+        "people": {
+            str(pid): _serialize_person(request, person, relations.get(pid))
+            for pid, person in tree.people.items()
+        },
+        "families": [_serialize_family(f, tree.children[f.id]) for f in tree.families.values()],
+    }
+
+
+def _load_person_in_tree(request, person_id):
+    me = services.ensure_person(request.user)
+    tree = services.load_tree(me)
+    services.require_in_tree(tree, person_id)
+    return tree, tree.people[person_id], me
+
+
+@extend_schema(tags=["Family Tree"], summary="Your family tree: people and family units")
+@api_view(["GET"])
+@permission_classes([permissions.IsAuthenticated])
+def get_tree(request):
+    return Response(tree_payload(request))
+
+
+@extend_schema(tags=["Family Tree"], request=AddRelativeSerializer, summary="Add or link a relative")
+@api_view(["POST"])
+@permission_classes([permissions.IsAuthenticated])
+@parser_classes(PARSERS)
+def add_person(request):
+    ser = AddRelativeSerializer(data=request.data)
+    if not ser.is_valid():
+        return Response(ser.errors, status=status.HTTP_400_BAD_REQUEST)
+    data = dict(ser.validated_data)
+    try:
+        person, invite_email = services.add_relative(request.user, data.pop("anchor_id"), data.pop("relation"), data)
+    except FamilyError as exc:
+        return _error(exc)
+    except IntegrityError:
+        return Response({"error": "That relationship conflicts with the tree.", "code": "conflict"}, status=400)
+
+    if invite_email:
+        try:
+            send_family_invitation_email(
+                sender=request.user,
+                receiver_email=invite_email,
+                receiver_name=person.fullname,
+                relationship_type=ser.validated_data["relation"].capitalize(),
+                is_new_user=True,
+            )
+        except Exception:  # an email failure must not undo the tree change
+            logger.exception("Family invite email failed")
+
+    return Response(
+        {"person_id": str(person.id), "invited": bool(invite_email), "tree": tree_payload(request)},
+        status=status.HTTP_201_CREATED,
+    )
+
+
+@extend_schema(tags=["Family Tree"], summary="One person: details, story and immediate family")
+@api_view(["GET", "PATCH", "DELETE"])
+@permission_classes([permissions.IsAuthenticated])
+@parser_classes(PARSERS)
+def person_detail(request, person_id):
+    try:
+        if request.method == "DELETE":
+            services.remove_person(request.user, person_id)
+            return Response({"tree": tree_payload(request)})
+
+        tree, person, me = _load_person_in_tree(request, person_id)
+
+        if request.method == "GET":
+            relations = services.relations_from(tree, me.id)
+            data = _serialize_person(request, person, relations.get(person.id), with_story=True)
+            ids = lambda s: sorted(str(x) for x in s)  # noqa: E731
+            data["immediate"] = {
+                "parents": ids(tree.parents_of(person.id)),
+                "partners": ids({p for f in tree.families_as_partner(person.id) for p in f.partner_ids} - {person.id}),
+                "children": ids(tree.children_of(person.id)),
+                "siblings": ids(
+                    {fc.person_id for f, _ in tree.families_as_child(person.id) for fc in tree.children[f.id]}
+                    - {person.id}
+                ),
+            }
+            return Response(data)
+
+        # PATCH
+        ser = EditPersonSerializer(data=request.data, partial=True)
+        if not ser.is_valid():
+            return Response(ser.errors, status=status.HTTP_400_BAD_REQUEST)
+        data = ser.validated_data
+        perms = services.permissions_for(request.user, person)
+
+        if person.user_id:
+            # Members set their own gender and birth date here (stored on their profile);
+            # relatives may only record a member's death.
+            is_self = person.user_id == request.user.id
+            allowed = {"gender", "date_of_birth"} if is_self else (
+                {"is_deceased", "date_of_death"} if perms["mark_deceased"] else set()
+            )
+            if set(data) - allowed:
+                raise FamilyError("Only they can change their own details.", status=403, code="forbidden")
+            profile = person.user.profile
+            if "gender" in data:
+                profile.gender = data["gender"] if data["gender"] in ("male", "female", "other") else "prefer_not_to_say"
+            if "date_of_birth" in data:
+                profile.date_of_birth = data["date_of_birth"]
+            if "is_deceased" in data:
+                profile.is_deceased = data["is_deceased"]
+                if not data["is_deceased"]:
+                    profile.date_of_death = None
+            if "date_of_death" in data:
+                profile.date_of_death = data["date_of_death"]
+            profile.save()
+        else:
+            for field in ("fullname", "gender", "date_of_birth", "is_deceased", "date_of_death", "photo"):
+                if field in data:
+                    setattr(person, field, data[field])
+            if person.is_deceased:
+                person.email = None
+            elif "email" in data:
+                person.email = (data["email"] or "").strip().lower() or None
+            if not person.is_deceased:
+                person.date_of_death = None
+            person.save()
+        return Response({"tree": tree_payload(request)})
+    except FamilyError as exc:
+        return _error(exc)
+
+
+@extend_schema(tags=["Family Tree"], request=StorySerializer, summary="Write the story of someone you added")
+@api_view(["PUT"])
+@permission_classes([permissions.IsAuthenticated])
+def person_story(request, person_id):
+    try:
+        _, person, _ = _load_person_in_tree(request, person_id)
+    except FamilyError as exc:
+        return _error(exc)
+    if not services.permissions_for(request.user, person)["write_story"]:
+        return Response(
+            {"error": "Only the person who added them can write their story.", "code": "forbidden"}, status=403
+        )
+    ser = StorySerializer(data=request.data)
+    if not ser.is_valid():
+        return Response(ser.errors, status=status.HTTP_400_BAD_REQUEST)
+    person.story = ser.validated_data["story"]
+    person.story_updated_at = timezone.now()
+    person.save(update_fields=["story", "story_updated_at", "updated_at"])
+    return Response({"story": {"text": person.story, "updated_at": person.story_updated_at, "has_story": bool(person.story.strip())}})
+
+
+def _family_in_tree(request, family_id):
+    me = services.ensure_person(request.user)
+    tree = services.load_tree(me)
+    fam = tree.families.get(family_id)
+    if fam is None:
+        raise FamilyError("That family isn't in your tree.", status=404, code="not_in_tree")
+    return fam
+
+
+@extend_schema(tags=["Family Tree"], request=EditFamilySerializer, summary="Edit a partnership (married, divorced...)")
+@api_view(["PATCH"])
+@permission_classes([permissions.IsAuthenticated])
+def family_detail(request, family_id):
+    ser = EditFamilySerializer(data=request.data, partial=True)
+    if not ser.is_valid():
+        return Response(ser.errors, status=status.HTTP_400_BAD_REQUEST)
+    try:
+        fam = _family_in_tree(request, family_id)
+    except FamilyError as exc:
+        return _error(exc)
+    for field, value in ser.validated_data.items():
+        setattr(fam, field, value)
+    fam.save()
+    return Response({"tree": tree_payload(request)})
+
+
+@extend_schema(tags=["Family Tree"], summary="Remove one link: a partner or a child from a family unit")
+@api_view(["DELETE"])
+@permission_classes([permissions.IsAuthenticated])
+def family_member(request, family_id, person_id):
+    try:
+        services.remove_link(request.user, family_id, person_id)
+    except FamilyError as exc:
+        return _error(exc)
+    return Response({"tree": tree_payload(request)})
+
+
+@extend_schema(tags=["Family Tree"], request=EditChildSerializer, summary="Change how a child belongs (adopted, step...)")
+@api_view(["PATCH"])
+@permission_classes([permissions.IsAuthenticated])
+def family_child(request, family_id, person_id):
+    ser = EditChildSerializer(data=request.data)
+    if not ser.is_valid():
+        return Response(ser.errors, status=status.HTTP_400_BAD_REQUEST)
+    try:
+        fam = _family_in_tree(request, family_id)
+        with transaction.atomic():
+            updated = FamilyChild.objects.filter(family=fam, person_id=person_id).update(
+                lineage=ser.validated_data["lineage"]
+            )
+    except FamilyError as exc:
+        return _error(exc)
+    except IntegrityError:
+        return Response(
+            {"error": "They already have birth parents in another family.", "code": "has_parents"}, status=400
+        )
+    if not updated:
+        return Response({"error": "That person isn't a child in this family.", "code": "not_member"}, status=404)
+    return Response({"tree": tree_payload(request)})
+
+
+@extend_schema(tags=["Family Tree"], summary="Search LegacyVerse members to add to your tree")
+@api_view(["GET"])
+@permission_classes([permissions.IsAuthenticated])
+def search_members(request):
+    results = services.search_members(request.user, request.query_params.get("q", ""))
+    return Response(
+        {
+            "results": [
+                {
+                    "user_id": str(r["user"].id),
+                    "name": r["user"].fullname,
+                    "username": r["user"].username,
+                    "photo": _photo_url(request, getattr(getattr(r["user"], "profile", None), "image", None)),
+                    "in_your_tree": r["in_your_tree"],
+                    "in_another_tree": r["in_another_tree"],
+                }
+                for r in results
+            ]
+        }
+    )
+
+
+@extend_schema(tags=["Family Tree"], request=LinkAccountSerializer, summary="Link a member's account to someone in the tree")
+@api_view(["POST"])
+@permission_classes([permissions.IsAuthenticated])
+def link_account(request, person_id):
+    ser = LinkAccountSerializer(data=request.data)
+    if not ser.is_valid():
+        return Response(ser.errors, status=status.HTTP_400_BAD_REQUEST)
+    try:
+        services.link_account(request.user, person_id, ser.validated_data["user_id"])
+    except FamilyError as exc:
+        return _error(exc)
+    return Response({"tree": tree_payload(request)})

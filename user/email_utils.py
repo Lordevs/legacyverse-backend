@@ -197,7 +197,7 @@ def send_family_invitation_email(sender, receiver_email, receiver_name, relation
             action_url = f"{settings.FRONTEND_URL}/?action=register&email={receiver_email}"
         else:
             subject = f"New Family Relationship Request from {sender.fullname}"
-            action_url = f"{settings.FRONTEND_URL}/family/requests"
+            action_url = f"{settings.FRONTEND_URL}/user/family"
 
         context = {
             "sender": sender,

@@ -1,6 +1,6 @@
 from django.contrib import admin
 from django.contrib.auth.admin import UserAdmin
-from .models import User, Profile, PasswordResetToken, FamilyRelationship
+from .models import User, Profile, PasswordResetToken
 
 
 @admin.register(User)
@@ -62,10 +62,3 @@ class PasswordResetTokenAdmin(admin.ModelAdmin):
     list_filter = ('is_used', 'created_at', 'expires_at')
     search_fields = ('user__email', 'user__fullname')
     readonly_fields = ('token', 'created_at')
-
-
-@admin.register(FamilyRelationship)
-class FamilyRelationshipAdmin(admin.ModelAdmin):
-    list_display = ('user', 'relationship_type', 'relative', 'status', 'created_at')
-    list_filter = ('relationship_type', 'status', 'created_at')
-    search_fields = ('user__email', 'user__fullname', 'relative__email', 'relative__fullname')

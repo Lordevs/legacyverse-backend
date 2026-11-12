@@ -51,7 +51,9 @@ def google_authenticate_and_respond(id_token_str):
         idinfo = google.oauth2.id_token.verify_oauth2_token(
             id_token_str,
             google.auth.transport.requests.Request(),
-            settings.GOOGLE_OAUTH_CLIENT_ID
+            settings.GOOGLE_OAUTH_CLIENT_ID,
+            # Tolerate small clock drift between this server and Google ("Token used too early").
+            clock_skew_in_seconds=10,
         )
         email = idinfo.get('email')
         fullname = idinfo.get('name')
@@ -69,8 +71,8 @@ def google_authenticate_and_respond(id_token_str):
             'user': UserSerializer(user).data,
             'created': created
         }, status=status.HTTP_200_OK)
-    except ValueError:
-        return Response({'error': 'Invalid Google token.'}, status=status.HTTP_400_BAD_REQUEST)
+    except ValueError as e:
+        return Response({'error': 'Invalid Google token.', 'details': str(e)}, status=status.HTTP_400_BAD_REQUEST)
     except Exception as e:
         return Response({'error': str(e)}, status=status.HTTP_400_BAD_REQUEST)
 

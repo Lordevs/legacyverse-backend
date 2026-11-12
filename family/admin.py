@@ -1,0 +1,24 @@
+from django.contrib import admin
+
+from .models import Family, FamilyChild, Person
+
+
+@admin.register(Person)
+class PersonAdmin(admin.ModelAdmin):
+    list_display = ("display_name", "user", "is_deceased", "email", "created_by", "created_at")
+    search_fields = ("fullname", "email", "user__email", "user__fullname")
+    list_filter = ("is_deceased", "gender")
+    raw_id_fields = ("user", "created_by")
+
+
+class FamilyChildInline(admin.TabularInline):
+    model = FamilyChild
+    extra = 0
+    raw_id_fields = ("person", "created_by")
+
+
+@admin.register(Family)
+class FamilyAdmin(admin.ModelAdmin):
+    list_display = ("__str__", "union_type", "union_status", "created_at")
+    raw_id_fields = ("partner1", "partner2", "created_by")
+    inlines = [FamilyChildInline]
