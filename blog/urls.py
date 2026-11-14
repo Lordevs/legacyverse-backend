@@ -1,6 +1,6 @@
 from django.urls import path, include
 from rest_framework.routers import DefaultRouter
-from . import views
+from . import views, ai_assist
 
 app_name = 'blog'
 
@@ -31,6 +31,9 @@ urlpatterns = [
     path('api/ai/generate-title/', views.generate_ai_title, name='generate-ai-title'),
     path('api/ai/generate-content/', views.generate_ai_content, name='generate-ai-content'),
     path('api/ai/rewrite-content/', views.rewrite_ai_content, name='rewrite-ai-content'),
+    path('api/ai/interview/', ai_assist.ai_interview, name='ai-interview'),
+    path('api/ai/transcribe/', ai_assist.ai_transcribe, name='ai-transcribe'),
+    path('api/ai/paraphrase/', ai_assist.ai_paraphrase, name='ai-paraphrase'),
     
     # User-specific endpoints
     path('api/user/saved-blogs/', views.user_saved_blogs, name='user-saved-blogs'),
