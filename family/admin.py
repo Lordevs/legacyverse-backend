@@ -1,6 +1,6 @@
 from django.contrib import admin
 
-from .models import Family, FamilyChild, Person
+from .models import Family, FamilyChild, FamilyInvite, Person
 
 
 @admin.register(Person)
@@ -22,3 +22,10 @@ class FamilyAdmin(admin.ModelAdmin):
     list_display = ("__str__", "union_type", "union_status", "created_at")
     raw_id_fields = ("partner1", "partner2", "created_by")
     inlines = [FamilyChildInline]
+
+
+@admin.register(FamilyInvite)
+class FamilyInviteAdmin(admin.ModelAdmin):
+    list_display = ("token", "created_by", "relation", "person", "channel", "email", "status", "expires_at")
+    list_filter = ("status", "channel")
+    raw_id_fields = ("created_by", "person", "anchor", "accepted_by")

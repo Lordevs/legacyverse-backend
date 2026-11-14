@@ -428,6 +428,163 @@ def _resolve_target(requester, data, tree):
     return person, True, person.email
 
 
+def _place(requester, tree, anchor, target, role, data):
+    """Put ``target`` into the family units around ``anchor`` as their parent, child, sibling or partner."""
+    in_tree = tree.contains(target.id)
+    if role == "parent":
+        if in_tree and target.id in tree.descendants_of(anchor.id):
+            raise FamilyError(f"{target.display_name} is a descendant of {anchor.display_name}.", code="cycle")
+        fam = tree.birth_family(anchor.id)
+        if fam is None:
+            fam = Family.objects.create(created_by=requester)
+            FamilyChild.objects.create(family=fam, person=anchor, created_by=requester)
+        if target.id in fam.partner_ids:
+            raise FamilyError("They are already linked as a parent.", code="exists")
+        target_gender = person_details(target)["gender"]
+        for pid in fam.partner_ids:
+            other = tree.people.get(pid) or Person.objects.get(id=pid)
+            if target_gender in ("male", "female") and person_details(other)["gender"] == target_gender:
+                word = "father" if target_gender == "male" else "mother"
+                raise FamilyError(
+                    f"{anchor.display_name} already has a {word} in the tree.", code="parent_exists"
+                )
+        if fam.partner1_id is None:
+            fam.partner1 = target
+        elif fam.partner2_id is None:
+            fam.partner2 = target
+        else:
+            raise FamilyError(f"{anchor.display_name} already has two parents.", code="parents_full")
+        fam.save()
+
+    elif role == "child":
+        if in_tree and target.id in tree.ancestors_of(anchor.id):
+            raise FamilyError(f"{target.display_name} is an ancestor of {anchor.display_name}.", code="cycle")
+        lineage = data.get("lineage") or "biological"
+        family_id = data.get("family_id")
+        own = tree.families_as_partner(anchor.id)
+        if family_id:
+            fam = next((f for f in own if str(f.id) == str(family_id)), None)
+            if fam is None:
+                raise FamilyError("Choose one of their partnerships.", code="bad_family")
+        elif len(own) == 1:
+            fam = own[0]
+        elif not own:
+            fam = Family.objects.create(partner1=anchor, created_by=requester)
+        else:
+            raise FamilyError(
+                "Who is the other parent?",
+                code="choose_family",
+                extra={"families": [str(f.id) for f in own]},
+            )
+        if any(fc.person_id == target.id for fc in tree.children.get(fam.id, [])):
+            raise FamilyError("They are already linked as a child.", code="exists")
+        if lineage == "biological" and FamilyChild.objects.filter(person=target, lineage="biological").exists():
+            raise FamilyError(
+                f"{target.display_name} already has birth parents in a tree.", code="has_parents"
+            )
+        FamilyChild.objects.create(family=fam, person=target, lineage=lineage, created_by=requester)
+
+    elif role == "sibling":
+        fam = tree.birth_family(anchor.id)
+        if fam is None:
+            fam = Family.objects.create(created_by=requester)
+            FamilyChild.objects.create(family=fam, person=anchor, created_by=requester)
+        if any(fc.person_id == target.id for fc in tree.children.get(fam.id, [])):
+            raise FamilyError("They are already siblings.", code="exists")
+        if FamilyChild.objects.filter(person=target, lineage="biological").exists():
+            raise FamilyError(
+                f"{target.display_name} already has parents in a tree. Add them as a child of those parents instead.",
+                code="has_parents",
+            )
+        FamilyChild.objects.create(family=fam, person=target, created_by=requester)
+
+    else:  # partner
+        own = tree.families_as_partner(anchor.id)
+        if any(target.id in f.partner_ids for f in own):
+            raise FamilyError("They are already partners.", code="exists")
+        open_family = next((f for f in own if len(f.partner_ids) == 1), None)
+        if open_family:
+            if open_family.partner1_id is None:
+                open_family.partner1 = target
+            else:
+                open_family.partner2 = target
+            open_family.save()
+        else:
+            Family.objects.create(
+                partner1=anchor,
+                partner2=target,
+                union_type=data.get("union_type") or "married",
+                created_by=requester,
+            )
+
+
+def _direct_link(tree, anchor_id, target_id):
+    """How target is directly linked to anchor: (family, "partner" | "child" | "parent" | "sibling") or None."""
+    for fam in tree.families_as_partner(anchor_id):
+        if target_id in fam.partner_ids:
+            return fam, "partner"
+        if any(fc.person_id == target_id for fc in tree.children[fam.id]):
+            return fam, "child"
+    for fam, _ in tree.families_as_child(anchor_id):
+        if target_id in fam.partner_ids:
+            return fam, "parent"
+        if any(fc.person_id == target_id for fc in tree.children[fam.id]):
+            return fam, "sibling"
+    return None
+
+
+def change_relation(requester, anchor_id, target_id, relation, data=None):
+    """
+    Re-label how ``target`` relates to ``anchor`` (e.g. a son added as a brother by mistake):
+    their current direct link is removed and they are placed again with the new relationship.
+    Everyone else in the tree stays where they are.
+    """
+    data = dict(data or {})
+    if relation not in RELATIONS:
+        raise FamilyError("Unknown relationship.", code="bad_relation")
+    role, implied_gender = RELATIONS[relation]
+    anchor_id, target_id = _uuid(anchor_id), _uuid(target_id)
+    if anchor_id == target_id:
+        raise FamilyError("A person can't be their own relative.")
+    me = ensure_person(requester)
+    with transaction.atomic():
+        tree = load_tree(me)
+        require_in_tree(tree, anchor_id, target_id)
+        link = _direct_link(tree, anchor_id, target_id)
+        if link is None:
+            raise FamilyError(
+                "They aren't directly related, so there's no relationship to change. Add the link instead.",
+                code="not_direct",
+            )
+        fam, current = link
+        if current == role:
+            # Same kind of link: only the gendered word may differ (e.g. brother -> sister).
+            pass
+        else:
+            # Detach the current link.
+            if current in ("partner", "parent"):
+                if fam.partner1_id == target_id:
+                    fam.partner1 = None
+                else:
+                    fam.partner2 = None
+                fam.save()
+            else:
+                FamilyChild.objects.filter(family=fam, person_id=target_id).delete()
+
+        target = Person.objects.select_related("user__profile").get(id=target_id)
+        # The relationship word implies a gender for people without an account (son -> male).
+        if implied_gender and not target.user_id and target.gender != implied_gender:
+            target.gender = implied_gender
+            target.save(update_fields=["gender", "updated_at"])
+
+        if current != role:
+            fresh = load_tree(tree.people[anchor_id])
+            anchor = fresh.people[anchor_id]
+            _place(requester, fresh, anchor, target, role, data)
+            _cleanup([fam.id])
+    return target
+
+
 def add_relative(requester, anchor_id, relation, data):
     """
     Add (or link) a relative of ``anchor_id``. ``relation`` is how the new person relates to the
@@ -449,93 +606,7 @@ def add_relative(requester, anchor_id, relation, data):
         target, created, invite_email = _resolve_target(requester, data, tree)
         if target.id == anchor.id:
             raise FamilyError("A person can't be their own relative.")
-        in_tree = tree.contains(target.id)
-
-        if role == "parent":
-            if in_tree and target.id in tree.descendants_of(anchor.id):
-                raise FamilyError(f"{target.display_name} is a descendant of {anchor.display_name}.", code="cycle")
-            fam = tree.birth_family(anchor.id)
-            if fam is None:
-                fam = Family.objects.create(created_by=requester)
-                FamilyChild.objects.create(family=fam, person=anchor, created_by=requester)
-            if target.id in fam.partner_ids:
-                raise FamilyError("They are already linked as a parent.", code="exists")
-            target_gender = person_details(target)["gender"]
-            for pid in fam.partner_ids:
-                other = tree.people.get(pid) or Person.objects.get(id=pid)
-                if target_gender in ("male", "female") and person_details(other)["gender"] == target_gender:
-                    word = "father" if target_gender == "male" else "mother"
-                    raise FamilyError(
-                        f"{anchor.display_name} already has a {word} in the tree.", code="parent_exists"
-                    )
-            if fam.partner1_id is None:
-                fam.partner1 = target
-            elif fam.partner2_id is None:
-                fam.partner2 = target
-            else:
-                raise FamilyError(f"{anchor.display_name} already has two parents.", code="parents_full")
-            fam.save()
-
-        elif role == "child":
-            if in_tree and target.id in tree.ancestors_of(anchor.id):
-                raise FamilyError(f"{target.display_name} is an ancestor of {anchor.display_name}.", code="cycle")
-            lineage = data.get("lineage") or "biological"
-            family_id = data.get("family_id")
-            own = tree.families_as_partner(anchor.id)
-            if family_id:
-                fam = next((f for f in own if str(f.id) == str(family_id)), None)
-                if fam is None:
-                    raise FamilyError("Choose one of their partnerships.", code="bad_family")
-            elif len(own) == 1:
-                fam = own[0]
-            elif not own:
-                fam = Family.objects.create(partner1=anchor, created_by=requester)
-            else:
-                raise FamilyError(
-                    "Who is the other parent?",
-                    code="choose_family",
-                    extra={"families": [str(f.id) for f in own]},
-                )
-            if any(fc.person_id == target.id for fc in tree.children.get(fam.id, [])):
-                raise FamilyError("They are already linked as a child.", code="exists")
-            if lineage == "biological" and FamilyChild.objects.filter(person=target, lineage="biological").exists():
-                raise FamilyError(
-                    f"{target.display_name} already has birth parents in a tree.", code="has_parents"
-                )
-            FamilyChild.objects.create(family=fam, person=target, lineage=lineage, created_by=requester)
-
-        elif role == "sibling":
-            fam = tree.birth_family(anchor.id)
-            if fam is None:
-                fam = Family.objects.create(created_by=requester)
-                FamilyChild.objects.create(family=fam, person=anchor, created_by=requester)
-            if any(fc.person_id == target.id for fc in tree.children.get(fam.id, [])):
-                raise FamilyError("They are already siblings.", code="exists")
-            if FamilyChild.objects.filter(person=target, lineage="biological").exists():
-                raise FamilyError(
-                    f"{target.display_name} already has parents in a tree. Add them as a child of those parents instead.",
-                    code="has_parents",
-                )
-            FamilyChild.objects.create(family=fam, person=target, created_by=requester)
-
-        else:  # partner
-            own = tree.families_as_partner(anchor.id)
-            if any(target.id in f.partner_ids for f in own):
-                raise FamilyError("They are already partners.", code="exists")
-            open_family = next((f for f in own if len(f.partner_ids) == 1), None)
-            if open_family:
-                if open_family.partner1_id is None:
-                    open_family.partner1 = target
-                else:
-                    open_family.partner2 = target
-                open_family.save()
-            else:
-                Family.objects.create(
-                    partner1=anchor,
-                    partner2=target,
-                    union_type=data.get("union_type") or "married",
-                    created_by=requester,
-                )
+        _place(requester, tree, anchor, target, role, data)
 
     return target, (invite_email if created else None)
 

@@ -14,10 +14,13 @@ from rest_framework.response import Response
 
 from user.email_utils import send_family_invitation_email
 
+from . import invites as invite_service
 from . import services
 from .models import Family, FamilyChild, Person
 from .serializers import (
     AddRelativeSerializer,
+    ChangeRelationSerializer,
+    CreateInviteSerializer,
     EditChildSerializer,
     EditFamilySerializer,
     EditPersonSerializer,
@@ -338,4 +341,81 @@ def link_account(request, person_id):
         services.link_account(request.user, person_id, ser.validated_data["user_id"])
     except FamilyError as exc:
         return _error(exc)
+    return Response({"tree": tree_payload(request)})
+
+
+@extend_schema(tags=["Family Tree"], request=ChangeRelationSerializer, summary="Change how someone is related (e.g. brother to son)")
+@api_view(["POST"])
+@permission_classes([permissions.IsAuthenticated])
+def change_relation(request, person_id):
+    ser = ChangeRelationSerializer(data=request.data)
+    if not ser.is_valid():
+        return Response(ser.errors, status=status.HTTP_400_BAD_REQUEST)
+    data = dict(ser.validated_data)
+    try:
+        services.change_relation(request.user, data.pop("anchor_id"), person_id, data.pop("relation"), data)
+    except FamilyError as exc:
+        return _error(exc)
+    except IntegrityError:
+        return Response({"error": "That relationship conflicts with the tree.", "code": "conflict"}, status=400)
+    return Response({"tree": tree_payload(request)})
+
+
+def _invite_summary(invite):
+    return {
+        "token": invite.token,
+        "url": invite_service.invite_url(invite),
+        "share_text": invite_service.share_text(invite),
+        "for": invite_service.describe(invite),
+        "channel": invite.channel,
+        "email": invite.email or None,
+        "status": "expired" if invite.status == "pending" and invite.is_expired else invite.status,
+        "created_at": invite.created_at,
+        "expires_at": invite.expires_at,
+    }
+
+
+@extend_schema(tags=["Family Tree"], request=CreateInviteSerializer, summary="Create a family invite (WhatsApp, email or link)")
+@api_view(["GET", "POST"])
+@permission_classes([permissions.IsAuthenticated])
+def invites(request):
+    if request.method == "GET":
+        qs = request.user.family_invites.select_related("created_by", "person__user", "anchor__user__profile")[:50]
+        return Response({"results": [_invite_summary(i) for i in qs]})
+    ser = CreateInviteSerializer(data=request.data)
+    if not ser.is_valid():
+        return Response(ser.errors, status=status.HTTP_400_BAD_REQUEST)
+    try:
+        invite = invite_service.create_invite(request.user, **ser.validated_data)
+    except FamilyError as exc:
+        return _error(exc)
+    return Response(_invite_summary(invite), status=status.HTTP_201_CREATED)
+
+
+@extend_schema(tags=["Family Tree"], summary="Preview an invite (public), or revoke your own")
+@api_view(["GET", "DELETE"])
+@permission_classes([permissions.AllowAny])
+def invite_detail(request, token):
+    try:
+        if request.method == "DELETE":
+            if not request.user.is_authenticated:
+                return Response({"error": "Log in to manage invitations."}, status=401)
+            invite_service.revoke_invite(request.user, token)
+            return Response(status=status.HTTP_204_NO_CONTENT)
+        invite = invite_service.get_invite(token)
+        return Response(invite_service.preview(invite, request.user))
+    except FamilyError as exc:
+        return _error(exc)
+
+
+@extend_schema(tags=["Family Tree"], summary="Accept an invite: join the tree in the invited place")
+@api_view(["POST"])
+@permission_classes([permissions.IsAuthenticated])
+def accept_invite(request, token):
+    try:
+        invite_service.accept_invite(request.user, token)
+    except FamilyError as exc:
+        return _error(exc)
+    except IntegrityError:
+        return Response({"error": "That place in the tree is no longer free.", "code": "conflict"}, status=400)
     return Response({"tree": tree_payload(request)})

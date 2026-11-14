@@ -246,3 +246,134 @@ class SelfDetailsTests(APITestCase):
         self.assertEqual(res.data["tree"]["people"][str(me.id)]["gender"], "male")
         res = self.client.patch(f"/api/family/people/{me.id}/", {"fullname": "X"}, format="json")
         self.assertEqual(res.status_code, 403)
+
+
+@mock.patch("family.views.send_family_invitation_email", lambda **kw: True)
+class ChangeRelationTests(APITestCase):
+    def setUp(self):
+        self.ali = make_user("ali@example.com", "Ali Khan")
+        self.client.force_authenticate(self.ali)
+        self.me = ensure_person(self.ali)
+
+    def add(self, anchor, relation, **data):
+        res = self.client.post("/api/family/people/", {"anchor_id": str(anchor), "relation": relation, **data}, format="json")
+        self.assertEqual(res.status_code, 201, res.data)
+        return res.data["person_id"]
+
+    def change(self, pid, relation, anchor=None, **data):
+        return self.client.post(
+            f"/api/family/people/{pid}/relation/",
+            {"anchor_id": str(anchor or self.me.id), "relation": relation, **data},
+            format="json",
+        )
+
+    def test_brother_added_by_mistake_becomes_son(self):
+        self.add(self.me.id, "father", fullname="Nauman")
+        self.add(self.me.id, "mother", fullname="Amina")
+        ahmed = self.add(self.me.id, "brother", fullname="Ahmed")
+        res = self.change(ahmed, "son")
+        self.assertEqual(res.status_code, 200, res.data)
+        tree = res.data["tree"]
+        self.assertEqual(tree["people"][ahmed]["relation_to_viewer"], "son")
+        self.assertEqual(tree["people"][ahmed]["generation"], 1)
+        # Parents keep me as their only child
+        parents = next(f for f in tree["families"] if len(f["partners"]) == 2)
+        self.assertEqual([c["person_id"] for c in parents["children"]], [str(self.me.id)])
+
+    def test_son_becomes_daughter_updates_gender(self):
+        kid = self.add(self.me.id, "son", fullname="Sam")
+        res = self.change(kid, "daughter")
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.data["tree"]["people"][kid]["relation_to_viewer"], "daughter")
+
+    def test_partner_becomes_sister_and_children_stay_mine(self):
+        wife = self.add(self.me.id, "wife", fullname="Sara")
+        res = self.change(wife, "sister")
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.data["tree"]["people"][wife]["relation_to_viewer"], "sister")
+
+    def test_not_directly_related(self):
+        dad = self.add(self.me.id, "father", fullname="Nauman")
+        grandpa = self.add(dad, "father", fullname="Yusuf")
+        res = self.change(grandpa, "brother")
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(res.data["code"], "not_direct")
+
+    def test_failed_change_rolls_back(self):
+        self.add(self.me.id, "father", fullname="Nauman")
+        ahmed = self.add(self.me.id, "brother", fullname="Ahmed")
+        res = self.change(ahmed, "father")  # already has a father
+        self.assertEqual(res.status_code, 400)
+        tree = self.client.get("/api/family/tree/").data
+        self.assertEqual(tree["people"][ahmed]["relation_to_viewer"], "brother")
+
+
+@mock.patch("family.views.send_family_invitation_email", lambda **kw: True)
+class InviteTests(APITestCase):
+    def setUp(self):
+        self.ali = make_user("ali@example.com", "Ali Khan")
+        self.client.force_authenticate(self.ali)
+        self.me = ensure_person(self.ali)
+
+    def invite(self, **body):
+        res = self.client.post("/api/family/invites/", body, format="json")
+        self.assertEqual(res.status_code, 201, res.data)
+        return res.data
+
+    def test_whatsapp_invite_places_new_member_as_son(self):
+        inv = self.invite(channel="whatsapp", relation="son", name="Ahmed")
+        self.assertIn("/join/family/", inv["url"])
+        self.assertIn("their son", inv["share_text"])
+        # Anyone can preview without logging in
+        self.client.force_authenticate(None)
+        prev = self.client.get(f"/api/family/invites/{inv['token']}/").data
+        self.assertEqual(prev["status"], "pending")
+        self.assertEqual(prev["role_line"], "as their son")
+        # New user signs up and accepts
+        ahmed = make_user("ahmed@example.com", "Ahmed Bashir", gender="prefer_not_to_say")
+        self.client.force_authenticate(ahmed)
+        res = self.client.post(f"/api/family/invites/{inv['token']}/accept/")
+        self.assertEqual(res.status_code, 200, res.data)
+        tree = res.data["tree"]
+        self.assertEqual(tree["people"][str(self.me.id)]["relation_to_viewer"], "father")
+        ahmed.profile.refresh_from_db()
+        self.assertEqual(ahmed.profile.gender, "male")
+        # Single use
+        other = make_user("x@example.com", "Someone")
+        self.client.force_authenticate(other)
+        self.assertEqual(self.client.post(f"/api/family/invites/{inv['token']}/accept/").status_code, 410)
+
+    def test_claim_invite_links_existing_node(self):
+        res = self.client.post("/api/family/people/", {"anchor_id": str(self.me.id), "relation": "brother", "fullname": "Omar"}, format="json")
+        omar_pid = res.data["person_id"]
+        inv = self.invite(channel="link", person_id=omar_pid)
+        omar = make_user("omar@example.com", "Omar Khan")
+        self.client.force_authenticate(omar)
+        res = self.client.post(f"/api/family/invites/{inv['token']}/accept/")
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(Person.objects.get(id=omar_pid).user_id, omar.id)
+        self.assertEqual(res.data["tree"]["people"][str(self.me.id)]["relation_to_viewer"], "brother")
+
+    @mock.patch("family.invites.send_mail")
+    def test_email_invite_is_sent_through_mail_backend(self, send):
+        inv = self.invite(channel="email", relation="sister", email="zara@example.com", name="Zara")
+        self.assertEqual(send.call_count, 1)
+        args, kwargs = send.call_args
+        self.assertEqual(args[3], ["zara@example.com"])
+        self.assertIn(inv["url"], kwargs["html_message"])
+
+    def test_revoked_and_expired_invites_fail(self):
+        inv = self.invite(relation="son")
+        self.assertEqual(self.client.delete(f"/api/family/invites/{inv['token']}/").status_code, 204)
+        bob = make_user("bob@example.com", "Bob")
+        self.client.force_authenticate(bob)
+        self.assertEqual(self.client.post(f"/api/family/invites/{inv['token']}/accept/").data["code"], "revoked")
+        from datetime import timedelta
+        from django.utils import timezone
+        from .models import FamilyInvite
+        self.client.force_authenticate(self.ali)
+        inv2 = self.invite(relation="daughter")
+        FamilyInvite.objects.filter(token=inv2["token"]).update(expires_at=timezone.now() - timedelta(days=1))
+        self.client.force_authenticate(bob)
+        self.assertEqual(self.client.post(f"/api/family/invites/{inv2['token']}/accept/").data["code"], "expired")
+        self.assertEqual(self.client.get("/api/family/invites/nope/").status_code, 404)

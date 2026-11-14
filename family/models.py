@@ -149,3 +149,63 @@ class FamilyChild(models.Model):
 
     def __str__(self):
         return f"{self.person} ({self.lineage}) in {self.family}"
+
+
+def _invite_token():
+    import secrets
+
+    return secrets.token_urlsafe(24)
+
+
+def _invite_expiry():
+    from datetime import timedelta
+
+    from django.utils import timezone
+
+    return timezone.now() + timedelta(days=30)
+
+
+class FamilyInvite(models.Model):
+    """
+    A shareable link that places whoever accepts it into the tree.
+
+    Either ``person`` is set (they ARE someone already in the tree who has no account yet), or
+    ``anchor`` + ``relation`` say where they go ("son of <anchor>"). Single use, expires.
+    """
+
+    CHANNELS = [("whatsapp", "WhatsApp"), ("email", "Email"), ("link", "Link")]
+    STATUSES = [("pending", "Pending"), ("accepted", "Accepted"), ("revoked", "Revoked")]
+
+    token = models.CharField(max_length=64, unique=True, default=_invite_token, editable=False)
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="family_invites")
+    person = models.ForeignKey(Person, on_delete=models.CASCADE, null=True, blank=True, related_name="invites")
+    anchor = models.ForeignKey(Person, on_delete=models.CASCADE, null=True, blank=True, related_name="+")
+    relation = models.CharField(max_length=12, blank=True)
+    invitee_name = models.CharField(max_length=255, blank=True)
+    email = models.EmailField(blank=True)
+    channel = models.CharField(max_length=10, choices=CHANNELS, default="link")
+    status = models.CharField(max_length=10, choices=STATUSES, default="pending")
+    accepted_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    accepted_at = models.DateTimeField(null=True, blank=True)
+    expires_at = models.DateTimeField(default=_invite_expiry)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(person__isnull=False) | (Q(anchor__isnull=False) & ~Q(relation="")),
+                name="family_invite_has_target",
+            )
+        ]
+
+    @property
+    def is_expired(self):
+        from django.utils import timezone
+
+        return self.expires_at <= timezone.now()
+
+    def __str__(self):
+        return f"Invite {self.token[:8]} by {self.created_by} ({self.status})"

@@ -55,3 +55,24 @@ class EditChildSerializer(serializers.Serializer):
 
 class LinkAccountSerializer(serializers.Serializer):
     user_id = serializers.UUIDField()
+
+
+class ChangeRelationSerializer(serializers.Serializer):
+    anchor_id = serializers.UUIDField(help_text="The person they're related to (usually you).")
+    relation = serializers.ChoiceField(choices=sorted(RELATIONS), help_text="Their new relationship to the anchor.")
+    lineage = serializers.ChoiceField(choices=FamilyChild.LINEAGES, required=False)
+    family_id = serializers.UUIDField(required=False, help_text="For children: which partnership they belong to.")
+
+
+class CreateInviteSerializer(serializers.Serializer):
+    channel = serializers.ChoiceField(choices=["whatsapp", "email", "link"], default="link")
+    person_id = serializers.UUIDField(required=False, help_text="Invite someone already in the tree who has no account.")
+    anchor_id = serializers.UUIDField(required=False, help_text="Who they're related to (defaults to you).")
+    relation = serializers.ChoiceField(choices=sorted(RELATIONS), required=False)
+    name = serializers.CharField(required=False, allow_blank=True, max_length=255)
+    email = serializers.EmailField(required=False, allow_blank=True)
+
+    def validate(self, attrs):
+        if not attrs.get("person_id") and not attrs.get("relation"):
+            raise serializers.ValidationError({"relation": "Choose how they're related, or who they are in the tree."})
+        return attrs
