@@ -12,9 +12,8 @@ from rest_framework.decorators import api_view, parser_classes, permission_class
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.response import Response
 
-from user.email_utils import send_family_invitation_email
-
 from . import invites as invite_service
+from . import matching, merging
 from . import services
 from .models import Family, FamilyChild, Person
 from .serializers import (
@@ -25,6 +24,8 @@ from .serializers import (
     EditFamilySerializer,
     EditPersonSerializer,
     LinkAccountSerializer,
+    MatchSerializer,
+    MergeSerializer,
     StorySerializer,
 )
 from .services import FamilyError
@@ -46,7 +47,7 @@ def _photo_url(request, image):
         return None
 
 
-def _serialize_person(request, person, relation, with_story=False):
+def _serialize_person(request, person, relation, with_story=False, claim_pending=False):
     viewer = request.user
     details = services.person_details(person)
     perms = services.permissions_for(viewer, person)
@@ -61,7 +62,8 @@ def _serialize_person(request, person, relation, with_story=False):
         "account": (
             {"user_id": str(person.user_id), "username": person.user.username} if person.user_id else None
         ),
-        "invite": {"status": "invited"} if (not person.user_id and person.email) else None,
+        # Invited: added with an email, or sent a claim link that hasn't been used yet.
+        "invite": {"status": "invited"} if (not person.user_id and (person.email or claim_pending)) else None,
         "email": person.email if (perms["edit"] and not person.user_id) else None,
         "story": {
             "has_story": bool(person.story.strip()),
@@ -97,10 +99,11 @@ def tree_payload(request):
     me = services.ensure_person(request.user)
     tree = services.load_tree(me)
     relations = services.relations_from(tree, me.id)
+    claims = invite_service.pending_claims(pid for pid, p in tree.people.items() if not p.user_id)
     return {
         "viewer_person_id": str(me.id),
         "people": {
-            str(pid): _serialize_person(request, person, relations.get(pid))
+            str(pid): _serialize_person(request, person, relations.get(pid), claim_pending=pid in claims)
             for pid, person in tree.people.items()
         },
         "families": [_serialize_family(f, tree.children[f.id]) for f in tree.families.values()],
@@ -130,6 +133,32 @@ def add_person(request):
     if not ser.is_valid():
         return Response(ser.errors, status=status.HTTP_400_BAD_REQUEST)
     data = dict(ser.validated_data)
+    confirm_new = data.pop("confirm_new")
+    not_duplicate_of = data.pop("not_duplicate_of")
+
+    # Safety net behind the client's live check: don't create a likely duplicate unless confirmed.
+    if _creates_new_person(data) and not confirm_new:
+        found = matching.match_people(
+            request.user,
+            fullname=data.get("fullname"),
+            anchor_id=data["anchor_id"],
+            relation=data["relation"],
+            date_of_birth=data.get("date_of_birth"),
+            gender=data.get("gender"),
+            email=data.get("email"),
+            is_deceased=data.get("is_deceased"),
+            include_members=not data.get("is_deceased"),
+        )
+        if found:
+            return Response(
+                {
+                    "error": "This person may already be in the tree.",
+                    "code": "possible_duplicate",
+                    "matches": _serialize_matches(request, found),
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
+
     try:
         person, invite_email = services.add_relative(request.user, data.pop("anchor_id"), data.pop("relation"), data)
     except FamilyError as exc:
@@ -137,15 +166,13 @@ def add_person(request):
     except IntegrityError:
         return Response({"error": "That relationship conflicts with the tree.", "code": "conflict"}, status=400)
 
+    if not_duplicate_of:
+        matching.dismiss_matches(request.user, person, not_duplicate_of)
+
     if invite_email:
+        # A claim link, so signing up attaches the account to this person even with another address.
         try:
-            send_family_invitation_email(
-                sender=request.user,
-                receiver_email=invite_email,
-                receiver_name=person.fullname,
-                relationship_type=ser.validated_data["relation"].capitalize(),
-                is_new_user=True,
-            )
+            invite_service.invite_added_relative(request.user, person)
         except Exception:  # an email failure must not undo the tree change
             logger.exception("Family invite email failed")
 
@@ -153,6 +180,103 @@ def add_person(request):
         {"person_id": str(person.id), "invited": bool(invite_email), "tree": tree_payload(request)},
         status=status.HTTP_201_CREATED,
     )
+
+
+def _creates_new_person(data):
+    """True when add-relative would create a person rather than link someone who exists."""
+    if data.get("person_id") or data.get("user_id"):
+        return False
+    email = (data.get("email") or "").strip()
+    return not (email and services.User.objects.filter(email__iexact=email).exists())
+
+
+def _serialize_matches(request, found):
+    me = services.ensure_person(request.user)
+    relations = services.relations_from(services.load_tree(me), me.id)
+    out = []
+    for m in found:
+        if m["kind"] == "person":
+            person = m["person"]
+            details = services.person_details(person)
+            rel = relations.get(person.id)
+            out.append(
+                {
+                    "kind": "person",
+                    "person_id": str(person.id),
+                    "name": details["name"],
+                    "photo": _photo_url(request, details["photo"]),
+                    "relation_to_viewer": rel["label"] if rel else None,
+                    "has_account": bool(person.user_id),
+                    "already_related": m["already_related"],
+                    "score": m["score"],
+                    "reasons": m["reasons"],
+                }
+            )
+        else:
+            user = m["user"]
+            profile = getattr(user, "profile", None)
+            out.append(
+                {
+                    "kind": "member",
+                    "user_id": str(user.id),
+                    "name": user.fullname,
+                    "username": user.username,
+                    "photo": _photo_url(request, profile.image if profile and profile.image else None),
+                    "in_another_tree": m["in_another_tree"],
+                    "score": m["score"],
+                    "reasons": m["reasons"],
+                }
+            )
+    return out
+
+
+@extend_schema(tags=["Family Tree"], request=MatchSerializer, summary="Find likely duplicates before adding someone")
+@api_view(["POST"])
+@permission_classes([permissions.IsAuthenticated])
+def match_people(request):
+    ser = MatchSerializer(data=request.data)
+    if not ser.is_valid():
+        return Response(ser.errors, status=status.HTTP_400_BAD_REQUEST)
+    found = matching.match_people(request.user, **ser.validated_data)
+    return Response({"results": _serialize_matches(request, found)})
+
+
+@extend_schema(tags=["Family Tree"], request=MergeSerializer, summary="Merge a duplicate into this person (or preview it)")
+@api_view(["POST"])
+@permission_classes([permissions.IsAuthenticated])
+def merge_person(request, person_id):
+    ser = MergeSerializer(data=request.data)
+    if not ser.is_valid():
+        return Response(ser.errors, status=status.HTTP_400_BAD_REQUEST)
+    data = ser.validated_data
+    try:
+        result = merging.merge_people(request.user, person_id, data["absorb_id"], data["fields"], data["dry_run"])
+    except FamilyError as exc:
+        return _error(exc)
+    if data["dry_run"]:
+        for person in result["people"].values():
+            person["photo"] = _photo_url(request, person["photo"])
+        return Response(result)
+    merge, survivor = result
+    return Response(
+        {
+            "merge_id": str(merge.id),
+            "survivor_id": str(survivor.id),
+            "absorbed_name": merge.absorbed_name,
+            "tree": tree_payload(request),
+        }
+    )
+
+
+@extend_schema(tags=["Family Tree"], summary="Undo a merge, if the tree hasn't changed since")
+@api_view(["POST"])
+@permission_classes([permissions.IsAuthenticated])
+def undo_merge(request, merge_id):
+    try:
+        merging.undo_merge(request.user, merge_id)
+    except FamilyError as exc:
+        return _error(exc)
+    return Response({"tree": tree_payload(request)})
 
 
 @extend_schema(tags=["Family Tree"], summary="One person: details, story and immediate family")
@@ -169,7 +293,10 @@ def person_detail(request, person_id):
 
         if request.method == "GET":
             relations = services.relations_from(tree, me.id)
-            data = _serialize_person(request, person, relations.get(person.id), with_story=True)
+            claim_pending = not person.user_id and person.id in invite_service.pending_claims([person.id])
+            data = _serialize_person(
+                request, person, relations.get(person.id), with_story=True, claim_pending=claim_pending
+            )
             ids = lambda s: sorted(str(x) for x in s)  # noqa: E731
             data["immediate"] = {
                 "parents": ids(tree.parents_of(person.id)),
@@ -403,7 +530,10 @@ def invite_detail(request, token):
             invite_service.revoke_invite(request.user, token)
             return Response(status=status.HTTP_204_NO_CONTENT)
         invite = invite_service.get_invite(token)
-        return Response(invite_service.preview(invite, request.user))
+        data = invite_service.preview(invite, request.user)
+        if data.get("person"):
+            data["person"]["photo"] = _photo_url(request, services.person_details(invite.person)["photo"])
+        return Response(data)
     except FamilyError as exc:
         return _error(exc)
 

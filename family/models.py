@@ -209,3 +209,50 @@ class FamilyInvite(models.Model):
 
     def __str__(self):
         return f"Invite {self.token[:8]} by {self.created_by} ({self.status})"
+
+
+class DismissedMatch(models.Model):
+    """
+    Two people someone confirmed are different ("No, add a new person"), so duplicate detection and
+    merge suggestions stop pairing them. Stored once per pair, ``person_a`` < ``person_b`` by id.
+    """
+
+    person_a = models.ForeignKey(Person, on_delete=models.CASCADE, related_name="+")
+    person_b = models.ForeignKey(Person, on_delete=models.CASCADE, related_name="+")
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["person_a", "person_b"], name="dismissed_match_unique_pair")]
+
+    def __str__(self):
+        return f"{self.person_a} is not {self.person_b}"
+
+
+class PersonMerge(models.Model):
+    """
+    Two people fused into one. ``before`` and ``after`` snapshot every row the merge touched (both
+    people, their family units and child links, invites, the survivor's profile gaps), so the merge
+    can be undone exactly, and only while the tree still looks like ``after``.
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    survivor = models.ForeignKey(Person, on_delete=models.SET_NULL, null=True, related_name="merges")
+    absorbed_id = models.UUIDField(help_text="The person merged away (deleted). Old links can resolve through this.")
+    absorbed_name = models.CharField(max_length=255)
+    merged_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    before = models.JSONField()
+    after = models.JSONField()
+    created_at = models.DateTimeField(auto_now_add=True)
+    undone_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [models.Index(fields=["absorbed_id"])]
+
+    def __str__(self):
+        return f"{self.absorbed_name} merged into {self.survivor}"

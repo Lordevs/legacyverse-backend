@@ -19,3 +19,6 @@ def claim_invited_person(sender, instance, created, **kwargs):
         person.user = instance
         person.email = None
         person.save(update_fields=["user", "email", "updated_at"])
+        from .services import fill_profile_gaps
+
+        fill_profile_gaps(instance, person)

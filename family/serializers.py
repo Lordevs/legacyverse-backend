@@ -23,6 +23,13 @@ class AddRelativeSerializer(serializers.Serializer):
     lineage = serializers.ChoiceField(choices=FamilyChild.LINEAGES, required=False)
     family_id = serializers.UUIDField(required=False, help_text="For children: which partnership they belong to.")
     union_type = serializers.ChoiceField(choices=Family.UNION_TYPES, required=False)
+    confirm_new = serializers.BooleanField(
+        required=False, default=False, help_text="Add a new person even though they look like someone already there."
+    )
+    not_duplicate_of = serializers.ListField(
+        child=serializers.UUIDField(), required=False, default=list,
+        help_text="People the user confirmed are someone else (from the duplicate prompt).",
+    )
 
     def validate(self, attrs):
         if not attrs.get("person_id") and not attrs.get("user_id") and not attrs.get("email") and not (attrs.get("fullname") or "").strip():
@@ -76,3 +83,23 @@ class CreateInviteSerializer(serializers.Serializer):
         if not attrs.get("person_id") and not attrs.get("relation"):
             raise serializers.ValidationError({"relation": "Choose how they're related, or who they are in the tree."})
         return attrs
+
+
+class MatchSerializer(serializers.Serializer):
+    fullname = serializers.CharField(required=False, allow_blank=True, max_length=255)
+    anchor_id = serializers.UUIDField(required=False, help_text="Who they're being added to.")
+    relation = serializers.ChoiceField(choices=sorted(RELATIONS), required=False)
+    gender = serializers.ChoiceField(choices=Person.GENDER_CHOICES, required=False)
+    date_of_birth = serializers.DateField(required=False, allow_null=True)
+    email = serializers.EmailField(required=False, allow_blank=True)
+    is_deceased = serializers.BooleanField(required=False, allow_null=True, default=None)
+    include_members = serializers.BooleanField(required=False, default=True)
+
+
+class MergeSerializer(serializers.Serializer):
+    absorb_id = serializers.UUIDField(help_text="The duplicate to merge into this person.")
+    fields = serializers.DictField(
+        child=serializers.CharField(), required=False, default=dict,
+        help_text="Which person's value to keep per detail: name, gender, birth_date, death, photo, email -> person id.",
+    )
+    dry_run = serializers.BooleanField(required=False, default=False, help_text="Preview only; nothing changes.")

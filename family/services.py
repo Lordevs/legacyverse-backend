@@ -331,20 +331,28 @@ def link_account(requester, person_id, user_id):
         person.user = user
         person.email = None
         person.save(update_fields=["user", "email", "updated_at"])
-
-        # Keep details the family recorded where the member hasn't filled them in.
-        profile = getattr(user, "profile", None)
-        if profile:
-            changed = False
-            if not profile.date_of_birth and person.date_of_birth:
-                profile.date_of_birth = person.date_of_birth
-                changed = True
-            if profile.gender in (None, "", "prefer_not_to_say") and person.gender in ("male", "female", "other"):
-                profile.gender = person.gender
-                changed = True
-            if changed:
-                profile.save()
+        fill_profile_gaps(user, person)
         return person
+
+
+def fill_profile_gaps(user, person):
+    """
+    When an account takes over a person (link, claim invite, or signup by invited email), keep what
+    the family recorded wherever the member's own profile is still empty. Members' details come
+    from their profile, so without this a "brother" would show as "sibling" once he joins.
+    """
+    profile = getattr(user, "profile", None)
+    if not profile:
+        return
+    changed = []
+    if not profile.date_of_birth and person.date_of_birth:
+        profile.date_of_birth = person.date_of_birth
+        changed.append("date_of_birth")
+    if profile.gender in (None, "", "prefer_not_to_say") and person.gender in ("male", "female", "other"):
+        profile.gender = person.gender
+        changed.append("gender")
+    if changed:
+        profile.save(update_fields=changed)
 
 
 def require_in_tree(tree, *person_ids):

@@ -1,6 +1,6 @@
 from django.contrib import admin
 
-from .models import Family, FamilyChild, FamilyInvite, Person
+from .models import DismissedMatch, Family, FamilyChild, FamilyInvite, Person, PersonMerge
 
 
 @admin.register(Person)
@@ -29,3 +29,16 @@ class FamilyInviteAdmin(admin.ModelAdmin):
     list_display = ("token", "created_by", "relation", "person", "channel", "email", "status", "expires_at")
     list_filter = ("status", "channel")
     raw_id_fields = ("created_by", "person", "anchor", "accepted_by")
+
+
+@admin.register(DismissedMatch)
+class DismissedMatchAdmin(admin.ModelAdmin):
+    list_display = ("person_a", "person_b", "created_by", "created_at")
+    raw_id_fields = ("person_a", "person_b", "created_by")
+
+
+@admin.register(PersonMerge)
+class PersonMergeAdmin(admin.ModelAdmin):
+    list_display = ("absorbed_name", "survivor", "merged_by", "created_at", "undone_at")
+    raw_id_fields = ("survivor", "merged_by")
+    readonly_fields = ("before", "after")

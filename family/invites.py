@@ -18,8 +18,10 @@ from .services import (
     _place,
     _uuid,
     ensure_person,
+    fill_profile_gaps,
     load_tree,
     person_details,
+    relations_from,
     require_in_tree,
 )
 
@@ -34,6 +36,25 @@ def _first(name):
     return (name or "").split(" ")[0] or name
 
 
+def claim_relation(invite):
+    """How the person being claimed relates to whoever sent the invite ("brother"), or None."""
+    inviter = Person.objects.filter(user_id=invite.created_by_id).first()
+    if not inviter:
+        return None
+    tree = load_tree(invite.person)
+    if inviter.id not in tree.people:
+        return None
+    rel = relations_from(tree, inviter.id).get(invite.person_id)
+    return rel["label"] if rel else None
+
+
+def claim_role(invite):
+    """Who a claim invite makes you: "Omar, Ali's brother", or just "Omar"."""
+    name = person_details(invite.person)["name"]
+    relation = claim_relation(invite)
+    return f"{name}, {_first(invite.created_by.fullname)}'s {relation}" if relation else name
+
+
 def describe(invite):
     """How the invitee fits in, from the inviter's side: "Arsalan's son", or "Ahmed" for a claim."""
     if invite.person_id:
@@ -45,7 +66,9 @@ def describe(invite):
 def share_text(invite):
     inviter = invite.created_by.fullname
     if invite.person_id:
-        who = f"you ({person_details(invite.person)['name']})"
+        relation = claim_relation(invite)
+        name = person_details(invite.person)["name"]
+        who = f"you as {name}, their {relation}," if relation else f"you as {name}"
     else:
         anchor = invite.anchor
         whose = "their" if anchor.user_id == invite.created_by_id else f"{person_details(anchor)['name']}'s"
@@ -107,7 +130,7 @@ def send_invite_email(invite):
     role = (
         f"as <strong>{escape(describe(invite))}</strong>"
         if not invite.person_id
-        else f"as <strong>{escape(person_details(invite.person)['name'])}</strong>"
+        else f"as <strong>{escape(claim_role(invite))}</strong>"
     )
     subject = f"{inviter} invited you to the family tree on LegacyVerse"
     html = f"""
@@ -129,6 +152,32 @@ def send_invite_email(invite):
         raise FamilyError("We couldn't send the email. Check the address or try again.", status=502, code="email_failed")
 
 
+def invite_added_relative(requester, person):
+    """
+    Email a claim link to a relative who was just added with an email address. Accepting it attaches
+    the new account to this exact person, whatever address or sign-in method they use; the email
+    match on signup (``signals.claim_invited_person``) stays as a fallback.
+    """
+    invite = FamilyInvite.objects.create(
+        created_by=requester,
+        person=person,
+        channel="email",
+        email=person.email,
+        invitee_name=person.fullname,
+    )
+    send_invite_email(invite)
+    return invite
+
+
+def pending_claims(person_ids):
+    """Ids of people with an unexpired, pending claim invite."""
+    return set(
+        FamilyInvite.objects.filter(
+            person_id__in=list(person_ids), status="pending", expires_at__gt=timezone.now()
+        ).values_list("person_id", flat=True)
+    )
+
+
 def get_invite(token):
     invite = (
         FamilyInvite.objects.select_related("created_by", "person__user__profile", "anchor__user__profile")
@@ -144,7 +193,7 @@ def preview(invite, viewer=None):
     """Public summary shown on the join page before signing in."""
     tree_size = len(load_tree(invite.anchor or invite.person).people) if invite.status == "pending" else None
     if invite.person_id:
-        role_line = f"as {person_details(invite.person)['name']}"
+        role_line = f"as {claim_role(invite)}"
     else:
         anchor = invite.anchor
         whose = "their" if anchor.user_id == invite.created_by_id else f"{person_details(anchor)['name']}'s"
@@ -161,6 +210,13 @@ def preview(invite, viewer=None):
         "relation": invite.relation or None,
         "tree_size": tree_size,
         "expires_at": invite.expires_at,
+        # A claim invite: they are already in the tree as this person, shown on the join page as
+        # "Is this you?". Kept to name, photo and relation; no dates on a public link.
+        "person": (
+            {"name": person_details(invite.person)["name"], "relation_to_inviter": claim_relation(invite)}
+            if invite.person_id and state == "pending"
+            else None
+        ),
     }
     if viewer and viewer.is_authenticated:
         person = Person.objects.filter(user=viewer).first()
@@ -199,15 +255,14 @@ def accept_invite(user, token):
                     raise FamilyError(
                         "You're already part of another family tree, so this place can't be linked automatically.",
                         code="in_another_tree",
+                        # Lets the client offer to merge the two nodes once merging exists.
+                        extra={"person_id": str(mine.id)},
                     )
                 mine.delete()
             person.user = user
             person.email = None
             person.save(update_fields=["user", "email", "updated_at"])
-            profile = getattr(user, "profile", None)
-            if profile and not profile.date_of_birth and person.date_of_birth:
-                profile.date_of_birth = person.date_of_birth
-                profile.save(update_fields=["date_of_birth"])
+            fill_profile_gaps(user, person)
         else:
             target = mine or ensure_person(user)
             role, implied_gender = RELATIONS[invite.relation]
