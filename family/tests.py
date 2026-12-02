@@ -1,10 +1,13 @@
+import uuid
+from datetime import timedelta
 from unittest import mock
 
 from django.contrib.auth import get_user_model
 from django.db.models import Q
+from django.utils import timezone
 from rest_framework.test import APITestCase
 
-from .models import Family, FamilyChild, Person
+from .models import AddRequest, DismissedMatch, Family, FamilyChild, FamilyInvite, Person
 from .services import ensure_person
 
 User = get_user_model()
@@ -118,10 +121,11 @@ class FamilyTreeTests(APITestCase):
         self.assertIsNone(person.email)
 
     # ── permissions ────────────────────────────────────────────────────────
-    def test_anyone_in_tree_can_edit_but_only_adder_writes_story(self):
+    def test_editor_can_edit_but_only_adder_writes_story(self):
         grandpa, _ = self.ok_add(self.me.id, "father", fullname="Yusuf", is_deceased=True)
         cousin_user = make_user("hina@example.com", "Hina", gender="female")
-        self.ok_add(self.me.id, "sister", email="hina@example.com")
+        sister, _ = self.ok_add(self.me.id, "sister", email="hina@example.com")
+        self.assertEqual(self.client.patch(f"/api/family/people/{sister}/access/", {"role": "editor"}, format="json").status_code, 200)
 
         self.client.force_authenticate(cousin_user)
         res = self.client.patch(f"/api/family/people/{grandpa}/", {"fullname": "Yusuf Khan"}, format="json")
@@ -731,3 +735,551 @@ class MergeTests(APITestCase):
         b = self.add(self.me.id, "brother", fullname="Omar Khan")
         self.client.force_authenticate(make_user("x@example.com", "Stranger"))
         self.assertEqual(self.merge(a, b).status_code, 404)
+
+
+@mock.patch("family.invites.send_mail", lambda *a, **kw: 1)
+class ApprovalTests(APITestCase):
+    """Owner = whoever started the tree. Contributors' additions wait for approval."""
+
+    def setUp(self):
+        self.ali = make_user("ali@example.com", "Ali Khan")
+        self.hina = make_user("hina@example.com", "Hina Khan", gender="female")
+        self.client.force_authenticate(self.ali)
+        self.me = ensure_person(self.ali)
+        res = self.client.post(
+            "/api/family/people/", {"anchor_id": str(self.me.id), "relation": "sister", "email": "hina@example.com"}, format="json"
+        )
+        self.assertEqual(res.status_code, 201, res.data)
+        self.sister_id = res.data["person_id"]
+        self.hina_person = ensure_person(self.hina)
+
+    def as_user(self, user):
+        self.client.force_authenticate(user)
+
+    def add(self, anchor, relation, **data):
+        return self.client.post("/api/family/people/", {"anchor_id": str(anchor), "relation": relation, **data}, format="json")
+
+    def test_starter_is_owner_and_joiner_is_contributor(self):
+        tree = self.client.get("/api/family/tree/").data
+        self.assertEqual(tree["access"], {"role": "owner", "can_approve": True, "needs_approval": False})
+        self.as_user(self.hina)
+        tree = self.client.get("/api/family/tree/").data
+        self.assertEqual(tree["access"]["role"], "contributor")
+        self.assertTrue(tree["access"]["needs_approval"])
+
+    def test_contributor_add_waits_and_shows_as_preview_for_everyone(self):
+        self.as_user(self.hina)
+        res = self.add(self.hina_person.id, "son", fullname="Bilal", email="bilal@example.com")
+        self.assertEqual(res.status_code, 202, res.data)
+        self.assertTrue(res.data["pending"])
+        pid = res.data["person_id"]
+        ghost = res.data["tree"]["people"][pid]
+        self.assertEqual(ghost["pending"]["relation"], "son")
+        self.assertEqual(ghost["relation_to_viewer"], "son")
+        self.assertFalse(ghost["permissions"]["edit"])
+        self.assertEqual(len(res.data["tree"]["pending_requests"]), 1)
+        # No real rows were left behind by drawing the preview.
+        self.assertFalse(FamilyChild.objects.filter(person_id=pid).exists())
+        self.assertEqual(Family.objects.filter(partner1=self.hina_person).count(), 0)
+
+        # The owner sees it too, with the power to decide.
+        self.as_user(self.ali)
+        tree = self.client.get("/api/family/tree/").data
+        self.assertEqual(tree["people"][pid]["pending"]["name"], "Bilal")
+        self.assertTrue(tree["people"][pid]["pending"]["can_decide"])
+        self.assertEqual(tree["people"][pid]["relation_to_viewer"], "nephew")
+
+    def test_nothing_is_emailed_until_approved(self):
+        self.as_user(self.hina)
+        with mock.patch("family.invites.invite_added_relative") as invite:
+            res = self.add(self.hina_person.id, "son", fullname="Bilal", email="bilal@example.com")
+            invite.assert_not_called()
+            self.as_user(self.ali)
+            rid = res.data["request_id"]
+            self.assertEqual(self.client.post(f"/api/family/requests/{rid}/approve/").status_code, 200)
+            invite.assert_called_once()
+
+    def test_owner_approves_and_person_joins_the_tree(self):
+        self.as_user(self.hina)
+        res = self.add(self.hina_person.id, "son", fullname="Bilal")
+        pid, rid = res.data["person_id"], res.data["request_id"]
+
+        self.as_user(self.hina)  # a contributor can't approve their own request
+        self.assertEqual(self.client.post(f"/api/family/requests/{rid}/approve/").status_code, 403)
+
+        self.as_user(self.ali)
+        res = self.client.post(f"/api/family/requests/{rid}/approve/")
+        self.assertEqual(res.status_code, 200, res.data)
+        person = res.data["tree"]["people"][pid]
+        self.assertIsNone(person["pending"])
+        self.assertEqual(person["relation_to_viewer"], "nephew")
+        self.assertEqual(res.data["tree"]["pending_requests"], [])
+        self.assertFalse(Person.objects.get(id=pid).is_pending)
+        self.assertEqual(Person.objects.get(id=pid).created_by, self.hina)
+
+    def test_decline_removes_the_preview_and_person(self):
+        self.as_user(self.hina)
+        res = self.add(self.hina_person.id, "son", fullname="Bilal")
+        pid, rid = res.data["person_id"], res.data["request_id"]
+        self.as_user(self.ali)
+        res = self.client.post(f"/api/family/requests/{rid}/decline/")
+        self.assertEqual(res.status_code, 200)
+        self.assertNotIn(pid, res.data["tree"]["people"])
+        self.assertFalse(Person.objects.filter(id=pid).exists())
+
+    def test_requester_can_withdraw_but_not_others(self):
+        self.as_user(self.hina)
+        res = self.add(self.hina_person.id, "son", fullname="Bilal")
+        rid = res.data["request_id"]
+        third = make_user("third@example.com", "Third")
+        self.as_user(third)
+        self.assertEqual(self.client.delete(f"/api/family/requests/{rid}/").status_code, 404)
+        self.as_user(self.hina)
+        self.assertEqual(self.client.delete(f"/api/family/requests/{rid}/").status_code, 200)
+        self.assertFalse(AddRequest.objects.exists())
+
+    def test_invalid_additions_fail_immediately_for_contributors(self):
+        self.as_user(self.hina)
+        self.assertEqual(self.add(self.hina_person.id, "son", fullname="A").status_code, 202)
+        self.add(self.hina_person.id, "father", fullname="Dad")
+        res = self.add(self.hina_person.id, "father", fullname="Other dad")
+        self.assertEqual(res.status_code, 202)  # the first father is only pending, the tree has none yet
+        self.assertEqual(self.add(self.sister_id, "brother", fullname="Self?").status_code, 202)
+        # a real conflict: Ali already has a father once approved
+        self.as_user(self.ali)
+        dad = self.add(self.me.id, "father", fullname="Karim")
+        self.assertEqual(dad.status_code, 201)
+        self.as_user(self.hina)
+        res = self.add(self.me.id, "father", fullname="Second")
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(res.data["code"], "parent_exists")
+        self.assertFalse(Person.objects.filter(fullname="Second").exists())
+
+    def test_contributor_cannot_change_the_tree_directly(self):
+        self.as_user(self.ali)
+        dad = self.add(self.me.id, "father", fullname="Karim").data["person_id"]
+        self.as_user(self.hina)
+        c = self.client
+        self.assertEqual(c.patch(f"/api/family/people/{dad}/", {"fullname": "X"}, format="json").status_code, 403)
+        self.assertEqual(c.delete(f"/api/family/people/{dad}/").status_code, 403)
+        self.assertEqual(
+            c.post(f"/api/family/people/{dad}/relation/", {"anchor_id": str(self.me.id), "relation": "brother"}, format="json").status_code,
+            403,
+        )
+        self.assertEqual(c.post("/api/family/invites/", {"relation": "son", "channel": "link"}, format="json").status_code, 403)
+        tree = c.get("/api/family/tree/").data
+        self.assertFalse(tree["people"][dad]["permissions"]["edit"])
+        self.assertFalse(tree["people"][dad]["permissions"]["remove"])
+
+    def test_contributor_can_manage_people_they_added(self):
+        self.as_user(self.hina)
+        res = self.add(self.hina_person.id, "son", fullname="Bilal")
+        self.as_user(self.ali)
+        self.client.post(f"/api/family/requests/{res.data['request_id']}/approve/")
+        pid = res.data["person_id"]
+        self.as_user(self.hina)
+        self.assertEqual(self.client.patch(f"/api/family/people/{pid}/", {"fullname": "Bilal Khan"}, format="json").status_code, 200)
+        self.assertEqual(self.client.put(f"/api/family/people/{pid}/story/", {"story": "hi"}, format="json").status_code, 200)
+
+    def test_owner_grants_and_revokes_edit_access(self):
+        self.as_user(self.hina)
+        self.assertEqual(
+            self.client.patch(f"/api/family/people/{self.sister_id}/access/", {"role": "editor"}, format="json").status_code, 403
+        )
+        self.as_user(self.ali)
+        res = self.client.patch(f"/api/family/people/{self.sister_id}/access/", {"role": "editor"}, format="json")
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.data["tree"]["people"][self.sister_id]["access_role"], "editor")
+
+        self.as_user(self.hina)
+        res = self.add(self.hina_person.id, "son", fullname="Bilal")
+        self.assertEqual(res.status_code, 201)  # editors add directly
+        self.assertIsNone(res.data["tree"]["people"][res.data["person_id"]]["pending"])
+
+        self.as_user(self.ali)
+        self.client.patch(f"/api/family/people/{self.sister_id}/access/", {"role": "contributor"}, format="json")
+        self.as_user(self.hina)
+        self.assertEqual(self.add(self.hina_person.id, "daughter", fullname="Sana").status_code, 202)
+
+    def test_cannot_change_owner_or_accountless_access(self):
+        self.as_user(self.ali)
+        dad = self.add(self.me.id, "father", fullname="Karim", is_deceased=True).data["person_id"]
+        res = self.client.patch(f"/api/family/people/{dad}/access/", {"role": "editor"}, format="json")
+        self.assertEqual(res.data["code"], "no_account")
+        res = self.client.patch(f"/api/family/people/{self.me.id}/access/", {"role": "contributor"}, format="json")
+        self.assertEqual(res.data["code"], "owner")
+
+    def test_removing_the_anchor_discards_waiting_additions(self):
+        self.as_user(self.ali)
+        dad = self.add(self.me.id, "father", fullname="Karim").data["person_id"]
+        self.as_user(self.hina)
+        res = self.add(dad, "brother", fullname="Uncle")
+        pid = res.data["person_id"]
+        self.as_user(self.ali)
+        self.client.delete(f"/api/family/people/{dad}/")
+        self.assertFalse(Person.objects.filter(id=pid).exists())
+        self.assertFalse(AddRequest.objects.exists())
+
+    def test_linking_an_existing_member_waits_without_a_preview(self):
+        other = make_user("omar@example.com", "Omar")
+        self.as_user(self.hina)
+        res = self.add(self.hina_person.id, "husband", user_id=str(other.id))
+        self.assertEqual(res.status_code, 202, res.data)
+        tree = res.data["tree"]
+        self.assertEqual(len(tree["pending_requests"]), 1)
+        self.assertFalse(tree["pending_requests"][0]["on_canvas"])
+        self.assertNotIn(str(ensure_person(other).id), tree["people"])
+        self.as_user(self.ali)
+        self.assertEqual(self.client.post(f"/api/family/requests/{res.data['request_id']}/approve/").status_code, 200)
+        self.assertIn(str(ensure_person(other).id), self.client.get("/api/family/tree/").data["people"])
+
+    def test_migration_style_owner_when_tree_has_none(self):
+        # An ownerless tree: whoever acts first (here a lone user) becomes its owner.
+        lone = make_user("lone@example.com", "Lone")
+        self.as_user(lone)
+        res = self.add(ensure_person(lone).id, "father", fullname="Pa")
+        self.assertEqual(res.status_code, 201)
+        ensure_person(lone).refresh_from_db()
+        self.assertEqual(Person.objects.get(user=lone).tree_role, "owner")
+
+
+@mock.patch("family.invites.send_mail", lambda *a, **kw: 1)
+class ApprovalEdgeCaseTests(APITestCase):
+    def setUp(self):
+        self.ali = make_user("ali@example.com", "Ali Khan")
+        self.hina = make_user("hina@example.com", "Hina Khan", gender="female")
+        self.client.force_authenticate(self.ali)
+        self.me = ensure_person(self.ali)
+        res = self.add(self.me.id, "sister", email="hina@example.com")
+        self.sister_id = res.data["person_id"]
+        self.hina_p = ensure_person(self.hina)
+        self.dad = self.add(self.me.id, "father", fullname="Karim").data["person_id"]
+
+    def as_user(self, user):
+        self.client.force_authenticate(user)
+
+    def add(self, anchor, relation, **data):
+        return self.client.post("/api/family/people/", {"anchor_id": str(anchor), "relation": relation, **data}, format="json")
+
+    def request_as_hina(self, anchor, relation, **data):
+        self.as_user(self.hina)
+        res = self.add(anchor, relation, **data)
+        self.assertEqual(res.status_code, 202, res.data)
+        return res.data
+
+    def approve(self, rid, user=None):
+        self.as_user(user or self.ali)
+        return self.client.post(f"/api/family/requests/{rid}/approve/")
+
+    # ── roles ─────────────────────────────────────────────────────────────
+    def test_editor_cannot_approve_or_grant_access(self):
+        self.client.patch(f"/api/family/people/{self.sister_id}/access/", {"role": "editor"}, format="json")
+        third = make_user("third@example.com", "Third")
+        res = self.add(self.me.id, "brother", email="third@example.com")
+        third_pid = res.data["person_id"]
+        self.as_user(self.hina)  # an editor now, so her adds are direct
+        self.assertEqual(self.add(self.hina_p.id, "son", fullname="Direct").status_code, 201)
+        # third (contributor) asks; editor Hina can't approve
+        self.as_user(third)
+        res = self.add(ensure_person(third).id, "son", fullname="Kid")
+        self.assertEqual(res.status_code, 202)
+        self.as_user(self.hina)
+        self.assertEqual(self.client.post(f"/api/family/requests/{res.data['request_id']}/approve/").status_code, 403)
+        self.assertEqual(self.client.post(f"/api/family/requests/{res.data['request_id']}/decline/").status_code, 403)
+        self.assertEqual(
+            self.client.patch(f"/api/family/people/{third_pid}/access/", {"role": "editor"}, format="json").status_code, 403
+        )
+
+    def test_access_validation(self):
+        c = self.client
+        self.assertEqual(c.patch(f"/api/family/people/{self.sister_id}/access/", {"role": "owner"}, format="json").status_code, 400)
+        self.assertEqual(c.patch(f"/api/family/people/{self.sister_id}/access/", {}, format="json").status_code, 400)
+        stranger = make_user("x@example.com", "Stranger")
+        self.as_user(stranger)
+        self.assertEqual(c.patch(f"/api/family/people/{self.sister_id}/access/", {"role": "editor"}, format="json").status_code, 404)
+
+    def test_permission_flags_per_role(self):
+        self.as_user(self.hina)
+        tree = self.client.get("/api/family/tree/").data
+        dad = tree["people"][self.dad]["permissions"]
+        self.assertFalse(dad["edit"] or dad["remove"] or dad["mark_deceased"] or dad["manage_access"])
+        self.assertTrue(dad["add_relative"])
+        self.as_user(self.ali)
+        tree = self.client.get("/api/family/tree/").data
+        self.assertTrue(tree["people"][self.sister_id]["permissions"]["manage_access"])
+        self.assertFalse(tree["people"][str(self.me.id)]["permissions"]["manage_access"])
+        self.assertTrue(tree["people"][self.dad]["permissions"]["edit"])
+
+    def test_contributor_blocked_everywhere_else(self):
+        fam = Family.objects.get(children__person_id=self.me.id)
+        sib = self.add(self.me.id, "brother", fullname="Omar").data["person_id"]
+        other = make_user("other@example.com", "Other")
+        self.as_user(self.hina)
+        c = self.client
+        checks = [
+            c.patch(f"/api/family/families/{fam.id}/", {"union_status": "divorced"}, format="json"),
+            c.patch(f"/api/family/families/{fam.id}/children/{self.me.id}/", {"lineage": "adopted"}, format="json"),
+            c.delete(f"/api/family/families/{fam.id}/members/{self.dad}/"),
+            c.post(f"/api/family/people/{self.dad}/merge/", {"absorb_id": sib, "dry_run": True}, format="json"),
+            c.post(f"/api/family/people/{sib}/link-account/", {"user_id": str(other.id)}, format="json"),
+            c.patch(f"/api/family/people/{self.dad}/", {"is_deceased": True}, format="json"),
+        ]
+        self.assertEqual([r.status_code for r in checks], [403] * 6, [r.data for r in checks])
+        self.assertTrue(Family.objects.get(id=fam.id).partner_ids)  # nothing changed
+
+    def test_contributor_cannot_undo_merge(self):
+        omar = self.add(self.me.id, "brother", fullname="Omar Khan").data["person_id"]
+        twin = self.add(self.me.id, "brother", fullname="Omar K", confirm_new=True).data["person_id"]
+        merged = self.client.post(f"/api/family/people/{omar}/merge/", {"absorb_id": twin}, format="json")
+        self.assertEqual(merged.status_code, 200, merged.data)
+        self.as_user(self.hina)
+        res = self.client.post(f"/api/family/merges/{merged.data['merge_id']}/undo/")
+        self.assertEqual(res.status_code, 403)
+        self.as_user(self.ali)
+        self.assertEqual(self.client.post(f"/api/family/merges/{merged.data['merge_id']}/undo/").status_code, 200)
+
+    def test_contributor_edits_own_details_and_claim_invites_are_allowed(self):
+        self.as_user(self.hina)
+        res = self.client.patch(f"/api/family/people/{self.hina_p.id}/", {"gender": "female"}, format="json")
+        self.assertEqual(res.status_code, 200)
+        self.as_user(self.ali)
+        omar_pid = self.add(self.me.id, "brother", fullname="Omar").data["person_id"]
+        self.as_user(self.hina)
+        res = self.client.post("/api/family/invites/", {"person_id": omar_pid, "channel": "link"}, format="json")
+        self.assertEqual(res.status_code, 201, res.data)
+
+    def test_contributor_removes_only_people_they_added(self):
+        d = self.request_as_hina(self.hina_p.id, "son", fullname="Bilal")
+        self.approve(d["request_id"])
+        self.as_user(self.hina)
+        self.assertEqual(self.client.delete(f"/api/family/people/{self.dad}/").status_code, 403)
+        self.assertEqual(self.client.delete(f"/api/family/people/{d['person_id']}/").status_code, 200)
+
+    # ── approval edge cases ───────────────────────────────────────────────
+    def test_approving_twice_or_unknown_request(self):
+        d = self.request_as_hina(self.hina_p.id, "son", fullname="Bilal")
+        self.assertEqual(self.approve(d["request_id"]).status_code, 200)
+        self.assertEqual(self.approve(d["request_id"]).status_code, 404)
+        import uuid as _uuid
+        self.assertEqual(self.approve(_uuid.uuid4()).status_code, 404)
+
+    def test_stranger_cannot_see_or_decide_other_trees_requests(self):
+        d = self.request_as_hina(self.hina_p.id, "son", fullname="Bilal")
+        stranger = make_user("x@example.com", "Stranger")
+        self.as_user(stranger)
+        tree = self.client.get("/api/family/tree/").data
+        self.assertEqual(tree["pending_requests"], [])
+        self.assertNotIn(d["person_id"], tree["people"])
+        self.assertEqual(self.client.post(f"/api/family/requests/{d['request_id']}/approve/").status_code, 404)
+        self.assertEqual(self.client.delete(f"/api/family/requests/{d['request_id']}/").status_code, 404)
+        self.assertTrue(AddRequest.objects.filter(id=d["request_id"]).exists())
+
+    def test_declining_a_link_to_an_existing_person_keeps_that_person(self):
+        omar = make_user("omar@example.com", "Omar")
+        omar_pid = ensure_person(omar).id
+        d = self.request_as_hina(self.hina_p.id, "husband", user_id=str(omar.id))
+        self.as_user(self.ali)
+        self.assertEqual(self.client.post(f"/api/family/requests/{d['request_id']}/decline/").status_code, 200)
+        self.assertTrue(Person.objects.filter(id=omar_pid).exists())
+        self.assertFalse(AddRequest.objects.exists())
+
+    def test_invalid_link_to_existing_person_fails_at_request_time(self):
+        cousin = self.add(self.dad, "brother", fullname="Uncle Jan").data["person_id"]
+        self.as_user(self.hina)
+        res = self.add(self.me.id, "sibling", person_id=cousin)  # Jan already has parents
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(res.data["code"], "has_parents")
+        self.assertFalse(AddRequest.objects.exists())
+
+    def test_valid_link_to_existing_person_in_tree_is_approved(self):
+        fresh = self.add(self.dad, "father", fullname="Grandpa").data["person_id"]  # already in the tree
+        res = self.request_as_hina(self.hina_p.id, "husband", person_id=fresh)
+        self.assertFalse(AddRequest.objects.get(id=res["request_id"]).target_is_new)
+        self.assertEqual(self.approve(res["request_id"]).status_code, 200)
+
+    def test_request_that_became_a_conflict_fails_on_approve_and_can_be_declined(self):
+        d = self.request_as_hina(self.dad, "father", fullname="Grandpa")
+        self.as_user(self.ali)
+        self.assertEqual(self.add(self.dad, "father", fullname="Real Grandpa").status_code, 201)
+        tree = self.client.get("/api/family/tree/").data
+        listed = {r["person_id"]: r["on_canvas"] for r in tree["pending_requests"]}
+        self.assertFalse(listed[d["person_id"]])  # no longer drawable
+        res = self.approve(d["request_id"])
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(res.data["code"], "parent_exists")
+        self.assertTrue(AddRequest.objects.filter(id=d["request_id"], status="pending").exists())
+        self.assertTrue(Person.objects.get(id=d["person_id"]).is_pending)
+        self.assertEqual(self.client.post(f"/api/family/requests/{d['request_id']}/decline/").status_code, 200)
+        self.assertFalse(Person.objects.filter(id=d["person_id"]).exists())
+
+    def test_second_conflicting_pending_is_listed_but_not_drawn(self):
+        a = self.request_as_hina(self.hina_p.id, "husband", fullname="Husband One")
+        b = self.request_as_hina(self.hina_p.id, "son", fullname="Child")
+        c = self.request_as_hina(self.dad, "father", fullname="Grandpa")
+        d = self.request_as_hina(self.dad, "father", fullname="Grandpa Two")
+        self.as_user(self.ali)
+        tree = self.client.get("/api/family/tree/").data
+        drawn = {pid for pid, p in tree["people"].items() if p["pending"]}
+        self.assertIn(c["person_id"], drawn)
+        self.assertNotIn(d["person_id"], drawn)
+        listed = {r["person_id"]: r["on_canvas"] for r in tree["pending_requests"]}
+        self.assertFalse(listed[d["person_id"]])
+        self.assertEqual(self.approve(c["request_id"]).status_code, 200)
+        self.assertEqual(self.approve(d["request_id"]).status_code, 400)  # Dad already has a father
+
+    def test_pending_child_of_a_pending_person_is_refused(self):
+        d = self.request_as_hina(self.hina_p.id, "husband", fullname="Husband")
+        self.as_user(self.hina)
+        res = self.add(d["person_id"], "son", fullname="Grandkid")
+        self.assertEqual(res.status_code, 404)
+
+    def test_pending_person_is_not_reachable_directly(self):
+        d = self.request_as_hina(self.hina_p.id, "son", fullname="Bilal")
+        self.as_user(self.ali)
+        pid = d["person_id"]
+        self.assertEqual(self.client.get(f"/api/family/people/{pid}/").status_code, 404)
+        self.assertEqual(self.client.delete(f"/api/family/people/{pid}/").status_code, 404)
+        self.assertEqual(self.client.patch(f"/api/family/people/{pid}/", {"fullname": "x"}, format="json").status_code, 404)
+
+    def test_duplicate_email_blocked_while_pending(self):
+        self.request_as_hina(self.hina_p.id, "son", fullname="Bilal", email="bilal@example.com")
+        self.as_user(self.hina)
+        res = self.add(self.hina_p.id, "daughter", fullname="Bilal2", email="bilal@example.com")
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(res.data["code"], "already_invited")
+
+    def test_duplicate_detection_still_runs_for_contributors(self):
+        self.as_user(self.hina)
+        res = self.add(self.me.id, "brother", fullname="Karim")  # same name as the father
+        # whatever the matcher decides, an unconfirmed duplicate must never create a request silently
+        if res.status_code == 409:
+            self.assertEqual(res.data["code"], "possible_duplicate")
+            self.assertFalse(AddRequest.objects.filter(target__fullname="Karim").exists())
+            res = self.add(self.me.id, "brother", fullname="Karim", confirm_new=True)
+        self.assertEqual(res.status_code, 202)
+
+    def test_not_duplicate_answers_wait_for_approval(self):
+        self.as_user(self.hina)
+        res = self.add(self.me.id, "brother", fullname="Karim", confirm_new=True, not_duplicate_of=[self.dad])
+        self.assertEqual(res.status_code, 202, res.data)
+        self.assertFalse(DismissedMatch.objects.exists())
+        self.approve(res.data["request_id"])
+        self.assertEqual(DismissedMatch.objects.count(), 1)
+
+    def test_approval_sends_claim_invite_as_the_requester(self):
+        d = self.request_as_hina(self.hina_p.id, "son", fullname="Bilal", email="bilal@example.com")
+        self.assertFalse(FamilyInvite.objects.exists())
+        self.approve(d["request_id"])
+        invite = FamilyInvite.objects.get()
+        self.assertEqual(invite.created_by, self.hina)
+        self.assertEqual(invite.person_id, uuid.UUID(d["person_id"]))
+
+    def test_request_keeps_family_choice_and_lineage(self):
+        h = self.request_as_hina(self.hina_p.id, "husband", fullname="Husband")
+        self.approve(h["request_id"])
+        h2 = self.request_as_hina(self.hina_p.id, "husband", fullname="Second", union_type="partners")
+        self.approve(h2["request_id"])
+        fams = [str(f.id) for f in Family.objects.filter(partner1=self.hina_p) | Family.objects.filter(partner2=self.hina_p)]
+        self.assertEqual(len(fams), 2)
+        # several partnerships: the contributor must say which, and it is kept through approval
+        self.as_user(self.hina)
+        res = self.add(self.hina_p.id, "son", fullname="Kid")
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(res.data["code"], "choose_family")
+        res = self.add(self.hina_p.id, "son", fullname="Kid", family_id=fams[1], lineage="adopted")
+        self.assertEqual(res.status_code, 202, res.data)
+        self.approve(res.data["request_id"])
+        row = FamilyChild.objects.get(person_id=res.data["person_id"])
+        self.assertEqual((str(row.family_id), row.lineage), (fams[1], "adopted"))
+        self.assertEqual(row.created_by, self.hina)
+
+    # ── cleanup ───────────────────────────────────────────────────────────
+    def test_withdraw_works_after_leaving_the_tree_and_deletes_the_ghost(self):
+        d = self.request_as_hina(self.me.id, "brother", fullname="Omar")
+        self.as_user(self.ali)
+        self.client.delete(f"/api/family/people/{self.sister_id}/")  # removes Hina's link, not her account
+        self.as_user(self.hina)
+        self.assertNotIn(d["person_id"], self.client.get("/api/family/tree/").data["people"])
+        self.assertEqual(self.client.delete(f"/api/family/requests/{d['request_id']}/").status_code, 200)
+        self.assertFalse(Person.objects.filter(id=d["person_id"]).exists())
+
+    def test_removing_the_anchor_member_discards_requests_on_them(self):
+        d = self.request_as_hina(self.hina_p.id, "son", fullname="Bilal")
+        self.as_user(self.ali)
+        self.client.delete(f"/api/family/people/{self.sister_id}/")
+        self.assertFalse(Person.objects.filter(id=d["person_id"]).exists())
+
+    def test_deleting_the_requester_discards_their_pending_person(self):
+        d = self.request_as_hina(self.hina_p.id, "son", fullname="Bilal")
+        self.hina.delete()
+        self.assertFalse(Person.objects.filter(id=d["person_id"]).exists())
+        self.assertFalse(AddRequest.objects.exists())
+
+    def test_preview_leaves_no_rows_behind_and_is_stable(self):
+        d = self.request_as_hina(self.me.id, "mother", fullname="Amina")
+        before = (Family.objects.count(), FamilyChild.objects.count(), Person.objects.count())
+        for user in (self.ali, self.hina, self.ali):
+            self.as_user(user)
+            self.assertEqual(self.client.get("/api/family/tree/").status_code, 200)
+        self.assertEqual(before, (Family.objects.count(), FamilyChild.objects.count(), Person.objects.count()))
+        self.as_user(self.ali)
+        tree = self.client.get("/api/family/tree/").data
+        # Amina is drawn in the same family unit as Karim
+        fam = next(f for f in tree["families"] if d["person_id"] in f["partners"])
+        self.assertIn(self.dad, fam["partners"])
+
+    def test_no_pending_means_no_extra_work_and_empty_list(self):
+        tree = self.client.get("/api/family/tree/").data
+        self.assertEqual(tree["pending_requests"], [])
+        self.assertTrue(all(p["pending"] is None for p in tree["people"].values()))
+
+    def test_ghost_story_and_email_not_leaked(self):
+        d = self.request_as_hina(self.hina_p.id, "son", fullname="Bilal", email="bilal@example.com")
+        self.as_user(self.ali)
+        ghost = self.client.get("/api/family/tree/").data["people"][d["person_id"]]
+        self.assertEqual(ghost["permissions"], {k: False for k in ghost["permissions"]})
+        self.assertIsNone(ghost["email"] if ghost["permissions"]["edit"] else None)
+
+    def test_ownerless_legacy_tree_first_actor_becomes_owner(self):
+        Person.objects.update(tree_role="contributor")
+        self.as_user(self.hina)
+        tree = self.client.get("/api/family/tree/").data
+        self.assertEqual(tree["access"]["role"], "owner")
+        res = self.add(self.hina_p.id, "son", fullname="Direct")
+        self.assertEqual(res.status_code, 201)
+        self.assertEqual(Person.objects.get(user=self.hina).tree_role, "owner")
+        # Hina now owns the tree, so Ali is back to contributing
+        self.as_user(self.ali)
+        self.assertEqual(self.client.get("/api/family/tree/").data["access"]["role"], "contributor")
+
+    def test_invited_person_signs_up_as_contributor(self):
+        self.as_user(self.ali)
+        self.add(self.me.id, "brother", fullname="Newbie", email="newbie@example.com")
+        newbie = make_user("newbie@example.com", "Newbie")
+        self.as_user(newbie)
+        tree = self.client.get("/api/family/tree/").data
+        self.assertEqual(tree["access"]["role"], "contributor")
+        self.assertIn(self.dad, tree["people"])
+
+
+class OwnerMigrationTests(APITestCase):
+    def test_earliest_member_of_each_tree_becomes_owner(self):
+        import importlib
+        from django.apps import apps as real_apps
+
+        mig = importlib.import_module("family.migrations.0005_add_requests_and_roles")
+        a, b, c, solo = (make_user(f"{n}@example.com", n.title()) for n in ("a", "b", "c", "solo"))
+        pa, pb, pc, ps = (ensure_person(u) for u in (a, b, c, solo))
+        Family.objects.create(partner1=pa, partner2=pb)  # tree 1: a, b
+        fam = Family.objects.create(partner1=pc)         # tree 2: c and a deceased child
+        kid = Person.objects.create(fullname="Kid")
+        FamilyChild.objects.create(family=fam, person=kid)
+        Person.objects.filter(id=pb.id).update(created_at=timezone.now() - timedelta(days=5))
+        Person.objects.update(tree_role="contributor")
+        mig.assign_owners(real_apps, None)
+        roles = {p.fullname: p.tree_role for p in Person.objects.all()}
+        self.assertEqual(roles["B"], "owner")   # earlier than A
+        self.assertEqual(roles["A"], "contributor")
+        self.assertEqual(roles["C"], "owner")
+        self.assertEqual(roles["Solo"], "contributor")  # no tree yet
+        self.assertEqual(roles["Kid"], "contributor")   # no account

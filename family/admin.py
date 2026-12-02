@@ -1,13 +1,13 @@
 from django.contrib import admin
 
-from .models import DismissedMatch, Family, FamilyChild, FamilyInvite, Person, PersonMerge
+from .models import AddRequest, DismissedMatch, Family, FamilyChild, FamilyInvite, Person, PersonMerge
 
 
 @admin.register(Person)
 class PersonAdmin(admin.ModelAdmin):
-    list_display = ("display_name", "user", "is_deceased", "email", "created_by", "created_at")
+    list_display = ("display_name", "user", "tree_role", "is_pending", "is_deceased", "email", "created_by", "created_at")
     search_fields = ("fullname", "email", "user__email", "user__fullname")
-    list_filter = ("is_deceased", "gender")
+    list_filter = ("tree_role", "is_pending", "is_deceased", "gender")
     raw_id_fields = ("user", "created_by")
 
 
@@ -42,3 +42,10 @@ class PersonMergeAdmin(admin.ModelAdmin):
     list_display = ("absorbed_name", "survivor", "merged_by", "created_at", "undone_at")
     raw_id_fields = ("survivor", "merged_by")
     readonly_fields = ("before", "after")
+
+
+@admin.register(AddRequest)
+class AddRequestAdmin(admin.ModelAdmin):
+    list_display = ("target", "relation", "anchor", "requested_by", "status", "created_at")
+    list_filter = ("status",)
+    raw_id_fields = ("requested_by", "anchor", "target", "decided_by")

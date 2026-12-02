@@ -103,3 +103,7 @@ class MergeSerializer(serializers.Serializer):
         help_text="Which person's value to keep per detail: name, gender, birth_date, death, photo, email -> person id.",
     )
     dry_run = serializers.BooleanField(required=False, default=False, help_text="Preview only; nothing changes.")
+
+
+class AccessSerializer(serializers.Serializer):
+    role = serializers.ChoiceField(choices=["editor", "contributor"], help_text="editor: changes the tree directly.")

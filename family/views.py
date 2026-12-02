@@ -3,6 +3,7 @@ Family tree API. Everything is scoped to the requester's connected tree: you can
 anyone you are connected to through family units, and nobody else.
 """
 import logging
+import uuid
 
 from django.db import IntegrityError, transaction
 from django.utils import timezone
@@ -17,6 +18,7 @@ from . import matching, merging
 from . import services
 from .models import Family, FamilyChild, Person
 from .serializers import (
+    AccessSerializer,
     AddRelativeSerializer,
     ChangeRelationSerializer,
     CreateInviteSerializer,
@@ -47,10 +49,16 @@ def _photo_url(request, image):
         return None
 
 
-def _serialize_person(request, person, relation, with_story=False, claim_pending=False):
+NO_PERMISSIONS = {
+    "edit": False, "mark_deceased": False, "add_relative": False, "remove": False, "write_story": False,
+    "manage_access": False,
+}
+
+
+def _serialize_person(request, person, relation, role, with_story=False, claim_pending=False, pending=None):
     viewer = request.user
     details = services.person_details(person)
-    perms = services.permissions_for(viewer, person)
+    perms = NO_PERMISSIONS if pending else services.permissions_for(viewer, person, role)
     data = {
         "id": str(person.id),
         "name": details["name"],
@@ -77,6 +85,9 @@ def _serialize_person(request, person, relation, with_story=False, claim_pending
         "relation_to_viewer": relation["label"] if relation else None,
         "generation": relation["generation"] if relation else None,
         "permissions": perms,
+        "access_role": person.tree_role if person.user_id else None,
+        # Set while the owner hasn't approved this person yet; they are drawn as a preview.
+        "pending": _serialize_request(request, pending, role) if pending else None,
     }
     if with_story:
         data["story"]["text"] = person.story
@@ -95,26 +106,54 @@ def _serialize_family(family, rows):
     }
 
 
+def _serialize_request(request, req, role, on_canvas=True):
+    target = req.target
+    return {
+        "request_id": str(req.id),
+        "person_id": str(target.id),
+        "name": services.person_details(target)["name"],
+        "relation": req.relation,
+        "anchor_id": str(req.anchor_id),
+        "anchor_name": services.person_details(req.anchor)["name"],
+        "requested_by": {"user_id": str(req.requested_by_id), "name": req.requested_by.fullname},
+        "created_at": req.created_at,
+        "on_canvas": on_canvas,
+        "can_decide": role == "owner",
+        "can_cancel": req.requested_by_id == request.user.id or role == "owner",
+    }
+
+
 def tree_payload(request):
     me = services.ensure_person(request.user)
-    tree = services.load_tree(me)
-    relations = services.relations_from(tree, me.id)
-    claims = invite_service.pending_claims(pid for pid, p in tree.people.items() if not p.user_id)
-    return {
-        "viewer_person_id": str(me.id),
-        "people": {
-            str(pid): _serialize_person(request, person, relations.get(pid), claim_pending=pid in claims)
-            for pid, person in tree.people.items()
-        },
-        "families": [_serialize_family(f, tree.children[f.id]) for f in tree.families.values()],
-    }
+    real = services.load_tree(me)
+    role = services.role_in_tree(me, real)
+    requests = services.pending_requests(real)
+
+    with services.tree_with_pending(me, requests) as (tree, shown):
+        relations = services.relations_from(tree, me.id)
+        claims = invite_service.pending_claims(pid for pid, p in tree.people.items() if not p.user_id)
+        payload = {
+            "viewer_person_id": str(me.id),
+            "access": {"role": role, "can_approve": role == "owner", "needs_approval": not services.can_edit(role)},
+            "people": {
+                str(pid): _serialize_person(
+                    request, person, relations.get(pid), role, claim_pending=pid in claims, pending=shown.get(pid)
+                )
+                for pid, person in tree.people.items()
+            },
+            "families": [_serialize_family(f, tree.children[f.id]) for f in tree.families.values()],
+            "pending_requests": [
+                _serialize_request(request, r, role, on_canvas=r.target_id in shown) for r in requests
+            ],
+        }
+    return payload
 
 
 def _load_person_in_tree(request, person_id):
     me = services.ensure_person(request.user)
     tree = services.load_tree(me)
     services.require_in_tree(tree, person_id)
-    return tree, tree.people[person_id], me
+    return tree, tree.people[person_id], me, services.role_in_tree(me, tree)
 
 
 @extend_schema(tags=["Family Tree"], summary="Your family tree: people and family units")
@@ -160,11 +199,29 @@ def add_person(request):
             )
 
     try:
-        person, invite_email = services.add_relative(request.user, data.pop("anchor_id"), data.pop("relation"), data)
+        person, invite_email, pending = services.add_relative(
+            request.user, data.pop("anchor_id"), data.pop("relation"), data
+        )
     except FamilyError as exc:
         return _error(exc)
     except IntegrityError:
         return Response({"error": "That relationship conflicts with the tree.", "code": "conflict"}, status=400)
+
+    if pending:
+        # Nothing joins the tree until the owner approves; the duplicate answers wait with the request.
+        if not_duplicate_of:
+            pending.data = {**pending.data, "not_duplicate_of": [str(i) for i in not_duplicate_of]}
+            pending.save(update_fields=["data"])
+        return Response(
+            {
+                "person_id": str(person.id),
+                "invited": False,
+                "pending": True,
+                "request_id": str(pending.id),
+                "tree": tree_payload(request),
+            },
+            status=status.HTTP_202_ACCEPTED,
+        )
 
     if not_duplicate_of:
         matching.dismiss_matches(request.user, person, not_duplicate_of)
@@ -289,13 +346,13 @@ def person_detail(request, person_id):
             services.remove_person(request.user, person_id)
             return Response({"tree": tree_payload(request)})
 
-        tree, person, me = _load_person_in_tree(request, person_id)
+        tree, person, me, role = _load_person_in_tree(request, person_id)
 
         if request.method == "GET":
             relations = services.relations_from(tree, me.id)
             claim_pending = not person.user_id and person.id in invite_service.pending_claims([person.id])
             data = _serialize_person(
-                request, person, relations.get(person.id), with_story=True, claim_pending=claim_pending
+                request, person, relations.get(person.id), role, with_story=True, claim_pending=claim_pending
             )
             ids = lambda s: sorted(str(x) for x in s)  # noqa: E731
             data["immediate"] = {
@@ -314,7 +371,7 @@ def person_detail(request, person_id):
         if not ser.is_valid():
             return Response(ser.errors, status=status.HTTP_400_BAD_REQUEST)
         data = ser.validated_data
-        perms = services.permissions_for(request.user, person)
+        perms = services.permissions_for(request.user, person, role)
 
         if person.user_id:
             # Members set their own gender and birth date here (stored on their profile);
@@ -338,6 +395,12 @@ def person_detail(request, person_id):
                 profile.date_of_death = data["date_of_death"]
             profile.save()
         else:
+            if not perms["edit"]:
+                raise FamilyError(
+                    "Only the tree owner or an editor can change this person. Ask the owner for edit access.",
+                    status=403,
+                    code="needs_editor",
+                )
             for field in ("fullname", "gender", "date_of_birth", "is_deceased", "date_of_death", "photo"):
                 if field in data:
                     setattr(person, field, data[field])
@@ -358,10 +421,10 @@ def person_detail(request, person_id):
 @permission_classes([permissions.IsAuthenticated])
 def person_story(request, person_id):
     try:
-        _, person, _ = _load_person_in_tree(request, person_id)
+        _, person, _, role = _load_person_in_tree(request, person_id)
     except FamilyError as exc:
         return _error(exc)
-    if not services.permissions_for(request.user, person)["write_story"]:
+    if not services.permissions_for(request.user, person, role)["write_story"]:
         return Response(
             {"error": "Only the person who added them can write their story.", "code": "forbidden"}, status=403
         )
@@ -377,6 +440,7 @@ def person_story(request, person_id):
 def _family_in_tree(request, family_id):
     me = services.ensure_person(request.user)
     tree = services.load_tree(me)
+    services.require_editor(services.role_in_tree(me, tree))
     fam = tree.families.get(family_id)
     if fam is None:
         raise FamilyError("That family isn't in your tree.", status=404, code="not_in_tree")
@@ -548,4 +612,50 @@ def accept_invite(request, token):
         return _error(exc)
     except IntegrityError:
         return Response({"error": "That place in the tree is no longer free.", "code": "conflict"}, status=400)
+    return Response({"tree": tree_payload(request)})
+
+
+@extend_schema(tags=["Family Tree"], summary="Approve an addition waiting for the owner")
+@api_view(["POST"])
+@permission_classes([permissions.IsAuthenticated])
+def approve_request(request, request_id):
+    try:
+        req = services.decide_request(request.user, request_id, approve=True)
+    except FamilyError as exc:
+        return _error(exc)
+    except IntegrityError:
+        return Response({"error": "That relationship conflicts with the tree.", "code": "conflict"}, status=400)
+    person = req.target
+    if req.data.get("not_duplicate_of"):
+        matching.dismiss_matches(req.requested_by, person, [uuid.UUID(i) for i in req.data["not_duplicate_of"]])
+    if req.target_is_new and person.email:
+        try:
+            invite_service.invite_added_relative(req.requested_by, person)
+        except Exception:  # an email failure must not undo the approval
+            logger.exception("Family invite email failed")
+    return Response({"person_id": str(person.id), "tree": tree_payload(request)})
+
+
+@extend_schema(tags=["Family Tree"], summary="Decline an addition (owner) or withdraw your own")
+@api_view(["POST", "DELETE"])
+@permission_classes([permissions.IsAuthenticated])
+def decline_request(request, request_id):
+    try:
+        services.decide_request(request.user, request_id, approve=False)
+    except FamilyError as exc:
+        return _error(exc)
+    return Response({"tree": tree_payload(request)})
+
+
+@extend_schema(tags=["Family Tree"], request=AccessSerializer, summary="Let a member edit the tree directly (owner)")
+@api_view(["PATCH"])
+@permission_classes([permissions.IsAuthenticated])
+def person_access(request, person_id):
+    ser = AccessSerializer(data=request.data)
+    if not ser.is_valid():
+        return Response(ser.errors, status=status.HTTP_400_BAD_REQUEST)
+    try:
+        services.set_access(request.user, person_id, ser.validated_data["role"])
+    except FamilyError as exc:
+        return _error(exc)
     return Response({"tree": tree_payload(request)})

@@ -6,13 +6,15 @@ No HTTP here. Views call these functions and translate ``FamilyError`` into resp
 """
 import uuid
 from collections import defaultdict, deque
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 from django.contrib.auth import get_user_model
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import Q
+from django.utils import timezone
 
-from .models import Family, FamilyChild, Person
+from .models import AddRequest, Family, FamilyChild, Person
 
 User = get_user_model()
 
@@ -246,15 +248,42 @@ def relations_from(tree, origin_id):
 
 # ── Permissions ───────────────────────────────────────────────────────────────
 
-def permissions_for(viewer, person):
-    """Anyone in the tree may add, edit and remove; stories belong to whoever added the person."""
+def role_in_tree(me, tree):
+    """
+    The viewer's role in this tree: "owner", "editor" or "contributor". A tree nobody owns yet
+    (someone starting theirs) treats whoever is acting as its owner.
+    """
+    if me.tree_role in ("owner", "editor"):
+        return me.tree_role
+    has_owner = any(p.user_id and p.tree_role == "owner" for p in tree.people.values())
+    return "contributor" if has_owner else "owner"
+
+
+def can_edit(role):
+    return role in ("owner", "editor")
+
+
+def require_editor(role, message="Only the tree owner or an editor can do that. Ask the owner for edit access."):
+    if not can_edit(role):
+        raise FamilyError(message, status=403, code="needs_editor")
+
+
+def permissions_for(viewer, person, role):
+    """
+    Owners and editors change the tree directly. Contributors can add relatives (the owner approves
+    them) and look after people they added themselves; everything else is read-only for them.
+    Stories belong to whoever added the person.
+    """
     is_self = person.user_id == viewer.id
+    editor = can_edit(role)
+    own_addition = not person.user_id and person.created_by_id == viewer.id
     return {
-        "edit": is_self or not person.user_id,
-        "mark_deceased": not is_self,
+        "edit": is_self or (not person.user_id and (editor or own_addition)),
+        "mark_deceased": not is_self and editor,
         "add_relative": True,
-        "remove": not is_self,
-        "write_story": not person.user_id and person.created_by_id == viewer.id,
+        "remove": not is_self and (editor or own_addition),
+        "write_story": own_addition,
+        "manage_access": role == "owner" and bool(person.user_id) and not is_self and person.tree_role != "owner",
     }
 
 
@@ -306,6 +335,7 @@ def link_account(requester, person_id, user_id):
     me = ensure_person(requester)
     with transaction.atomic():
         tree = load_tree(me)
+        require_editor(role_in_tree(me, tree))
         pid = _uuid(person_id)
         require_in_tree(tree, pid)
         person = Person.objects.select_for_update().get(id=pid)
@@ -557,6 +587,7 @@ def change_relation(requester, anchor_id, target_id, relation, data=None):
     me = ensure_person(requester)
     with transaction.atomic():
         tree = load_tree(me)
+        require_editor(role_in_tree(me, tree))
         require_in_tree(tree, anchor_id, target_id)
         link = _direct_link(tree, anchor_id, target_id)
         if link is None:
@@ -593,11 +624,34 @@ def change_relation(requester, anchor_id, target_id, relation, data=None):
     return target
 
 
+def _json_placement(data):
+    """The placement options of an add, in a form that can wait in the database."""
+    out = {k: str(data[k]) for k in ("lineage", "family_id", "union_type") if data.get(k)}
+    if data.get("not_duplicate_of"):
+        out["not_duplicate_of"] = [str(i) for i in data["not_duplicate_of"]]
+    return out
+
+
+class _Rollback(Exception):
+    pass
+
+
+def _check_placement(requester, tree, anchor, target, role, data):
+    """Raise the same errors adding would, without changing anything."""
+    try:
+        with transaction.atomic():
+            _place(requester, tree, anchor, target, role, data)
+            raise _Rollback
+    except _Rollback:
+        pass
+
+
 def add_relative(requester, anchor_id, relation, data):
     """
     Add (or link) a relative of ``anchor_id``. ``relation`` is how the new person relates to the
     anchor: father, mother, parent, son, daughter, child, brother, sister, sibling, husband, wife,
-    spouse. Returns (person, invite_email).
+    spouse. Owners and editors change the tree at once; a contributor's addition becomes a request
+    the owner approves. Returns (person, invite_email, request); ``request`` is None when applied.
     """
     if relation not in RELATIONS:
         raise FamilyError("Unknown relationship.", code="bad_relation")
@@ -611,12 +665,132 @@ def add_relative(requester, anchor_id, relation, data):
         tree = load_tree(me)
         require_in_tree(tree, anchor_id)
         anchor = tree.people[anchor_id]
+        access = role_in_tree(me, tree)
         target, created, invite_email = _resolve_target(requester, data, tree)
         if target.id == anchor.id:
             raise FamilyError("A person can't be their own relative.")
-        _place(requester, tree, anchor, target, role, data)
 
-    return target, (invite_email if created else None)
+        if can_edit(access):
+            if me.tree_role != access:  # starting a tree makes you its owner
+                me.tree_role = access
+                me.save(update_fields=["tree_role", "updated_at"])
+            _place(requester, tree, anchor, target, role, data)
+            return target, (invite_email if created else None), None
+
+        _check_placement(requester, tree, anchor, target, role, data)
+        if created:
+            target.is_pending = True
+            target.save(update_fields=["is_pending", "updated_at"])
+        request = AddRequest.objects.create(
+            requested_by=requester,
+            anchor=anchor,
+            target=target,
+            target_is_new=created,
+            relation=relation,
+            data=_json_placement(data),
+        )
+    return target, None, request
+
+
+@contextmanager
+def tree_with_pending(me, requests):
+    """
+    The viewer's tree as it will look once the new people waiting for approval are in it, so they
+    can be drawn as previews. Yields (tree, {person_id: request}); everything is rolled back on exit.
+    Requests that no longer fit the tree are left out.
+    """
+    shown = {}
+    if not any(r.target_is_new for r in requests):
+        yield load_tree(me), shown
+        return
+    with transaction.atomic():
+        try:
+            tree = load_tree(me)
+            for req in requests:
+                anchor = tree.people.get(req.anchor_id)
+                if not req.target_is_new or anchor is None:
+                    continue
+                try:
+                    with transaction.atomic():
+                        _place(req.requested_by, tree, anchor, req.target, RELATIONS[req.relation][0], req.data)
+                except (FamilyError, IntegrityError):
+                    continue
+                shown[req.target_id] = req
+                tree = load_tree(me)
+            yield tree, shown
+        finally:
+            transaction.set_rollback(True)
+
+
+def pending_requests(tree):
+    return list(
+        AddRequest.objects.filter(status="pending", anchor_id__in=list(tree.people))
+        .select_related("requested_by", "anchor__user__profile", "target__user__profile")
+        .order_by("created_at")
+    )
+
+
+def decide_request(decider, request_id, approve):
+    """The owner approves (the person joins the tree) or declines; the requester may withdraw. Returns the request."""
+    me = ensure_person(decider)
+    with transaction.atomic():
+        req = (
+            AddRequest.objects.select_for_update(of=("self",))
+            .select_related("requested_by", "target")
+            .filter(id=_uuid(request_id), status="pending")
+            .first()
+        )
+        if req is None:
+            raise FamilyError("That request is no longer waiting.", status=404, code="not_found")
+        if not approve and req.requested_by_id == decider.id:
+            req.delete()  # withdrawing needs no place in the tree
+            return req
+        tree = load_tree(me)
+        require_in_tree(tree, req.anchor_id)
+        is_owner = role_in_tree(me, tree) == "owner"
+        if approve and not is_owner:
+            raise FamilyError("Only the tree owner can approve additions.", status=403, code="needs_owner")
+        if not approve and not is_owner and req.requested_by_id != decider.id:
+            raise FamilyError("Only the tree owner can decline additions.", status=403, code="needs_owner")
+
+        if not approve:
+            req.delete()  # a new person waiting only for this request goes with it
+            return req
+
+        if me.tree_role != "owner":  # an ownerless tree: whoever decides takes it over
+            me.tree_role = "owner"
+            me.save(update_fields=["tree_role", "updated_at"])
+        target = req.target
+        _place(req.requested_by, tree, tree.people[req.anchor_id], target, RELATIONS[req.relation][0], req.data)
+        if target.is_pending:
+            target.is_pending = False
+            target.save(update_fields=["is_pending", "updated_at"])
+        req.status = "approved"
+        req.decided_by = decider
+        req.decided_at = timezone.now()
+        req.save(update_fields=["status", "decided_by", "decided_at"])
+    return req
+
+
+def set_access(requester, person_id, role):
+    """The owner lets a member edit the tree directly ("editor"), or takes that back ("contributor")."""
+    if role not in ("editor", "contributor"):
+        raise FamilyError("Choose editor or contributor.", code="bad_role")
+    me = ensure_person(requester)
+    with transaction.atomic():
+        tree = load_tree(me)
+        if role_in_tree(me, tree) != "owner":
+            raise FamilyError("Only the tree owner can change who can edit.", status=403, code="needs_owner")
+        pid = _uuid(person_id)
+        require_in_tree(tree, pid)
+        person = Person.objects.select_for_update().get(id=pid)
+        if not person.user_id:
+            raise FamilyError("They need a LegacyVerse account before they can be given access.", code="no_account")
+        if person.id == me.id or person.tree_role == "owner":
+            raise FamilyError("The owner's access can't be changed.", code="owner")
+        person.tree_role = role
+        person.save(update_fields=["tree_role", "updated_at"])
+    return person
 
 
 def remove_link(requester, family_id, person_id):
@@ -624,6 +798,7 @@ def remove_link(requester, family_id, person_id):
     me = ensure_person(requester)
     with transaction.atomic():
         tree = load_tree(me)
+        require_editor(role_in_tree(me, tree))
         fam = tree.families.get(_uuid(family_id))
         if fam is None:
             raise FamilyError("That family isn't in your tree.", status=404, code="not_in_tree")
@@ -654,7 +829,14 @@ def remove_person(requester, person_id):
         if pid == me.id:
             raise FamilyError("You can't remove yourself from the tree here.", code="self")
         person = tree.people[pid]
+        if not permissions_for(requester, person, role_in_tree(me, tree))["remove"]:
+            raise FamilyError(
+                "Only the tree owner or an editor can remove people. Ask the owner for edit access.",
+                status=403,
+                code="needs_editor",
+            )
         touched = [f.id for f in tree.families_as_partner(pid)] + [f.id for f, _ in tree.families_as_child(pid)]
+        AddRequest.objects.filter(anchor=person).delete()  # their new people are discarded with them
         if person.user_id:
             Family.objects.filter(partner1=person).update(partner1=None)
             Family.objects.filter(partner2=person).update(partner2=None)

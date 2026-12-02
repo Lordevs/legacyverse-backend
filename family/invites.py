@@ -22,7 +22,9 @@ from .services import (
     load_tree,
     person_details,
     relations_from,
+    require_editor,
     require_in_tree,
+    role_in_tree,
 )
 
 logger = logging.getLogger(__name__)
@@ -102,6 +104,12 @@ def create_invite(requester, *, anchor_id=None, relation=None, person_id=None, n
         invite.person = person
         invite.invitee_name = invite.invitee_name or person.fullname
     else:
+        # An invite that places someone in the tree skips approval, so it is for editors.
+        require_editor(
+            role_in_tree(me, tree),
+            "Only the tree owner or an editor can invite someone into the tree. Add them as a relative instead "
+            "and the owner will approve it.",
+        )
         if relation not in RELATIONS:
             raise FamilyError("Choose how they're related.", code="bad_relation")
         aid = _uuid(anchor_id) if anchor_id else me.id

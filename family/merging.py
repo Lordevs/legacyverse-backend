@@ -26,7 +26,9 @@ from .services import (
     load_tree,
     person_details,
     relations_from,
+    require_editor,
     require_in_tree,
+    role_in_tree,
 )
 
 # Details someone chooses between when neither side has an account.
@@ -323,6 +325,7 @@ def merge_people(requester, survivor_id, absorb_id, fields=None, dry_run=False):
 
     with transaction.atomic():
         tree = load_tree(me)
+        require_editor(role_in_tree(me, tree))
         require_in_tree(tree, s_id, a_id)
         lock = Person.objects.select_for_update(of=("self",)).select_related("user__profile")
         survivor, absorbed = lock.get(id=s_id), lock.get(id=a_id)
@@ -381,6 +384,7 @@ def undo_merge(requester, merge_id):
         if not merge.survivor_id:
             raise FamilyError("The merged person has since been removed.", code="changed")
         tree = load_tree(me)
+        require_editor(role_in_tree(me, tree))
         require_in_tree(tree, merge.survivor_id)
         survivor = (
             Person.objects.select_for_update(of=("self",)).select_related("user__profile").get(id=merge.survivor_id)

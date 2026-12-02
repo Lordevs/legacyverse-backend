@@ -1,8 +1,8 @@
 from django.conf import settings
-from django.db.models.signals import post_save
+from django.db.models.signals import post_delete, post_save
 from django.dispatch import receiver
 
-from .models import Person
+from .models import AddRequest, Person
 
 
 @receiver(post_save, sender=settings.AUTH_USER_MODEL)
@@ -22,3 +22,10 @@ def claim_invited_person(sender, instance, created, **kwargs):
         from .services import fill_profile_gaps
 
         fill_profile_gaps(instance, person)
+
+
+@receiver(post_delete, sender=AddRequest)
+def discard_pending_person(sender, instance, **kwargs):
+    """A request that goes away (declined, withdrawn, anchor or requester deleted) takes its new person with it."""
+    if instance.target_is_new:
+        Person.objects.filter(id=instance.target_id, is_pending=True).delete()

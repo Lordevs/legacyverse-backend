@@ -51,6 +51,14 @@ class Person(models.Model):
     story = models.TextField(blank=True, max_length=50000)
     story_updated_at = models.DateTimeField(null=True, blank=True)
 
+    # What this member may do in the tree. The owner approves additions and grants editor access;
+    # editors change the tree directly; contributors' additions wait for the owner. Only meaningful
+    # for people with an account.
+    ROLES = [("owner", "Owner"), ("editor", "Editor"), ("contributor", "Contributor")]
+    tree_role = models.CharField(max_length=12, choices=ROLES, default="contributor")
+    # Created by a contributor's request and not in the tree until the owner approves it.
+    is_pending = models.BooleanField(default=False)
+
     created_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.SET_NULL,
@@ -256,3 +264,37 @@ class PersonMerge(models.Model):
 
     def __str__(self):
         return f"{self.absorbed_name} merged into {self.survivor}"
+
+
+class AddRequest(models.Model):
+    """
+    A contributor's request to add someone to the tree, waiting for the owner.
+
+    ``target`` is the person being added: a new person created in a pending state (``target_is_new``),
+    or an existing person / member to link. ``data`` holds the placement options (lineage, family...).
+    """
+
+    STATUSES = [("pending", "Pending"), ("approved", "Approved")]  # declined requests are deleted
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    requested_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="family_add_requests"
+    )
+    anchor = models.ForeignKey(Person, on_delete=models.CASCADE, related_name="+")
+    target = models.ForeignKey(Person, on_delete=models.CASCADE, related_name="add_requests")
+    target_is_new = models.BooleanField(default=False)
+    relation = models.CharField(max_length=12)
+    data = models.JSONField(default=dict, blank=True)
+    status = models.CharField(max_length=10, choices=STATUSES, default="pending")
+    decided_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    decided_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["created_at"]
+        indexes = [models.Index(fields=["status", "anchor"])]
+
+    def __str__(self):
+        return f"{self.requested_by} adds {self.target} as {self.relation} ({self.status})"
