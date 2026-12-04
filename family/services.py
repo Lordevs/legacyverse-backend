@@ -283,8 +283,18 @@ def permissions_for(viewer, person, role):
         "add_relative": True,
         "remove": not is_self and (editor or own_addition),
         "write_story": own_addition,
-        "manage_access": role == "owner" and bool(person.user_id) and not is_self and person.tree_role != "owner",
+        "manage_access": role == "owner" and bool(person.user_id) and not is_self,
     }
+
+
+def owner_ids(tree):
+    """Members of the tree who own it. A tree can have several owners with equal rights."""
+    return {pid for pid, p in tree.people.items() if p.user_id and p.tree_role == "owner"}
+
+
+def can_step_down(me, tree):
+    """An owner may give up ownership only while someone else still owns the tree."""
+    return me.tree_role == "owner" and bool(owner_ids(tree) - {me.id})
 
 
 def is_searchable_member(user):
@@ -772,22 +782,43 @@ def decide_request(decider, request_id, approve):
     return req
 
 
+ACCESS_ROLES = ("owner", "editor", "contributor")
+
+
 def set_access(requester, person_id, role):
-    """The owner lets a member edit the tree directly ("editor"), or takes that back ("contributor")."""
-    if role not in ("editor", "contributor"):
-        raise FamilyError("Choose editor or contributor.", code="bad_role")
+    """
+    An owner sets what a member may do: "owner" (co-owner: approves additions and manages access),
+    "editor" (changes the tree directly) or "contributor" (additions wait for an owner). Owners are
+    equal, so an owner can change another owner's access too. An owner can step down by changing
+    their own access, but the tree always keeps at least one owner.
+    """
+    if role not in ACCESS_ROLES:
+        raise FamilyError("Choose owner, editor or contributor.", code="bad_role")
     me = ensure_person(requester)
     with transaction.atomic():
         tree = load_tree(me)
-        if role_in_tree(me, tree) != "owner":
-            raise FamilyError("Only the tree owner can change who can edit.", status=403, code="needs_owner")
+        # Lock the owners first (in a fixed order) so two owners changing each other's access at the
+        # same moment are serialised, then decide from what is committed now.
+        owners = set(
+            Person.objects.select_for_update()
+            .filter(id__in=owner_ids(tree), tree_role="owner")
+            .order_by("id")
+            .values_list("id", flat=True)
+        )
+        if me.id not in owners and (owners or role_in_tree(me, tree) != "owner"):
+            raise FamilyError("Only a tree owner can change who can edit.", status=403, code="needs_owner")
         pid = _uuid(person_id)
         require_in_tree(tree, pid)
         person = Person.objects.select_for_update().get(id=pid)
         if not person.user_id:
             raise FamilyError("They need a LegacyVerse account before they can be given access.", code="no_account")
-        if person.id == me.id or person.tree_role == "owner":
-            raise FamilyError("The owner's access can't be changed.", code="owner")
+        if person.tree_role == role:
+            return person
+        if pid in owners and role != "owner" and not owners - {pid}:
+            raise FamilyError("A tree needs at least one owner. Make someone else an owner first.", code="last_owner")
+        if not owners and pid != me.id:  # an ownerless tree: whoever hands out access takes it over
+            me.tree_role = "owner"
+            me.save(update_fields=["tree_role", "updated_at"])
         person.tree_role = role
         person.save(update_fields=["tree_role", "updated_at"])
     return person

@@ -236,5 +236,5 @@ class GeminiAdapterTests(TestCase):
         listed = async_to_sync(mcp.list_tools)()
         tools = [{"name": t.name, "description": t.description or "", "input_schema": t.input_schema} for t in listed]
         decls = agent._declarations(tools)
-        self.assertEqual(len(decls), 7)
+        self.assertEqual(len(decls), 10)
         self.assertIn("anchor_id", decls[3].parameters_json_schema["properties"])

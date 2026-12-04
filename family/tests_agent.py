@@ -89,3 +89,65 @@ class AgentToolTests(TestCase):
         self.assertTrue(AddRequest.objects.filter(requested_by=sara).exists())
         self.assertTrue(tools.get_tree_summary(sara)["additions_need_owner_approval"])
         self.assertEqual(tools.remove_person(sara, True, pid)["code"], "needs_editor")
+
+
+class AgentAccessToolTests(TestCase):
+    def setUp(self):
+        self.ali = make_user("ali@example.com", "Ali Khan")
+        self.hina = make_user("hina@example.com", "Hina Khan", gender="female")
+        self.me = ensure_person(self.ali)
+
+    def link_hina(self):
+        from .services import add_relative
+
+        add_relative(self.ali, self.me.id, "sister", {"user_id": self.hina.id})
+        return ensure_person(self.hina)
+
+    def test_summary_reports_access(self):
+        hina_p = self.link_hina()
+        summary = tools.get_tree_summary(self.ali)
+        self.assertTrue(summary["can_manage_access"] and summary["can_remove_people"])
+        roles = {p["id"]: p["access_role"] for p in summary["people"]}
+        self.assertEqual(roles[str(self.me.id)], "owner")
+        self.assertEqual(roles[str(hina_p.id)], "contributor")
+        self.assertFalse(tools.get_tree_summary(self.hina)["can_manage_access"])
+
+    def test_set_member_access_preview_and_apply(self):
+        hina_p = self.link_hina()
+        res = tools.set_member_access(self.ali, False, str(hina_p.id), "owner")
+        self.assertTrue(res["ok"] and not res["applied"] and res["destructive"], res)
+        self.assertEqual(res["summary"], "Make Hina Khan a co-owner of the tree")
+        hina_p.refresh_from_db()
+        self.assertEqual(hina_p.tree_role, "contributor")
+        self.assertTrue(tools.set_member_access(self.ali, True, str(hina_p.id), "owner")["applied"])
+        hina_p.refresh_from_db()
+        self.assertEqual(hina_p.tree_role, "owner")
+        self.assertEqual(tools.set_member_access(self.ali, True, str(hina_p.id), "boss")["code"], "bad_role")
+
+    def test_contributor_cannot_set_access(self):
+        hina_p = self.link_hina()
+        self.assertEqual(tools.set_member_access(self.hina, True, str(hina_p.id), "owner")["code"], "needs_owner")
+
+    def test_list_and_decide_requests(self):
+        hina_p = self.link_hina()
+        added = tools.add_relative(self.hina, True, str(hina_p.id), "son", fullname="Bilal")
+        self.assertTrue(added["pending_owner_approval"], added)
+
+        listed = tools.list_pending_requests(self.ali)
+        self.assertTrue(listed["can_decide"])
+        self.assertEqual(len(listed["requests"]), 1)
+        req = listed["requests"][0]
+        self.assertEqual(req["summary"], "Add Bilal as son of Hina Khan")
+        self.assertFalse(tools.list_pending_requests(self.hina)["can_decide"])
+        self.assertTrue(tools.list_pending_requests(self.hina)["requests"][0]["requested_by_you"])
+
+        self.assertEqual(tools.decide_request(self.hina, True, req["request_id"], True)["code"], "needs_owner")
+        preview = tools.decide_request(self.ali, False, req["request_id"], True)
+        self.assertTrue(preview["ok"] and not preview["applied"], preview)
+        self.assertEqual(AddRequest.objects.get().status, "pending")
+
+        done = tools.decide_request(self.ali, True, req["request_id"], True)
+        self.assertTrue(done["ok"] and done["applied"], done)
+        self.assertEqual(done["summary"], "Approve adding Bilal as son of Hina Khan")
+        self.assertEqual(AddRequest.objects.get().status, "approved")
+        self.assertEqual(tools.list_pending_requests(self.ali)["requests"], [])

@@ -13,7 +13,7 @@ with a ``code`` the model can act on.
 from django.db import IntegrityError, transaction
 
 from . import matching, services
-from .models import Person
+from .models import AddRequest, Person
 from .serializers import AddRelativeSerializer
 from .services import RELATIONS, FamilyError
 
@@ -77,6 +77,7 @@ def get_tree_summary(user):
                 "deceased": bool(d["is_deceased"]),
                 "died": _year(d["death_date"]),
                 "has_account": bool(person.user_id),
+                "access_role": person.tree_role if person.user_id else None,
                 "relation_to_user": rel["label"] if rel else None,
                 "parents": ids(tree.parents_of(pid)),
                 "partners": ids({p for f in tree.families_as_partner(pid) for p in f.partner_ids} - {pid}),
@@ -90,6 +91,9 @@ def get_tree_summary(user):
         "user_name": _name(me),
         "user_role": role,
         "additions_need_owner_approval": not services.can_edit(role),
+        "can_remove_people": services.can_edit(role),
+        "can_manage_access": role == "owner",
+        "pending_requests": len(services.pending_requests(tree)),
         "people": people,
     }
 
@@ -313,6 +317,81 @@ def remove_person(user, apply, person_id):
             name = _name(tree.people[uuid_of(person_id)])
             services.remove_person(user, person_id)
             return {"ok": True, "destructive": True, "summary": f"Remove {name} from the tree"}
+
+        result = _run(apply, op)
+    except FamilyError as exc:
+        return _fail(exc)
+    result["applied"] = apply
+    return result
+
+
+# ── Approvals and access ──────────────────────────────────────────────────────
+
+def list_pending_requests(user):
+    """Additions waiting for an owner's approval, with what each would add."""
+    me = services.ensure_person(user)
+    tree = services.load_tree(me)
+    role = services.role_in_tree(me, tree)
+    requests = []
+    for req in services.pending_requests(tree):
+        requests.append(
+            {
+                "request_id": str(req.id),
+                "requested_by": req.requested_by.fullname,
+                "requested_by_you": req.requested_by_id == user.id,
+                "person": _name(req.target),
+                "person_is_new": req.target_is_new,
+                "relation": req.relation,
+                "anchor": _name(req.anchor),
+                "anchor_id": str(req.anchor_id),
+                "summary": f"Add {_name(req.target)} as {req.relation} of {_name(req.anchor)}",
+            }
+        )
+    return {"user_role": role, "can_decide": role == "owner", "requests": requests}
+
+
+def decide_request(user, apply, request_id, approve):
+    """An owner approves or declines a waiting addition; anyone may withdraw their own."""
+    try:
+        def op():
+            req = (
+                AddRequest.objects.select_related("requested_by", "anchor__user", "target__user")
+                .filter(id=uuid_of(request_id), status="pending")
+                .first()
+            )
+            label = f"{_name(req.target)} as {req.relation} of {_name(req.anchor)}" if req else "request"
+            services.decide_request(user, request_id, approve)
+            verb = "Approve adding" if approve else "Decline adding"
+            return {"ok": True, "summary": f"{verb} {label}"}
+
+        result = _run(apply, op)
+    except FamilyError as exc:
+        return _fail(exc)
+    except IntegrityError:
+        return {"ok": False, "code": "conflict", "error": "That addition now conflicts with the tree."}
+    result["applied"] = apply
+    return result
+
+
+ROLE_LABELS = {
+    "owner": "a co-owner of the tree",
+    "editor": "an editor (changes the tree directly)",
+    "contributor": "a contributor (additions need an owner's approval)",
+}
+
+
+def set_member_access(user, apply, person_id, role):
+    """An owner makes a member a co-owner, an editor or a contributor."""
+    if role not in services.ACCESS_ROLES:
+        return {"ok": False, "code": "bad_role", "error": "Use owner, editor or contributor."}
+    try:
+        def op():
+            person = services.set_access(user, person_id, role)
+            return {
+                "ok": True,
+                "destructive": role == "owner",  # flagged in the in-app checklist
+                "summary": f"Make {_name(person)} {ROLE_LABELS[role]}",
+            }
 
         result = _run(apply, op)
     except FamilyError as exc:

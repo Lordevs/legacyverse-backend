@@ -106,4 +106,8 @@ class MergeSerializer(serializers.Serializer):
 
 
 class AccessSerializer(serializers.Serializer):
-    role = serializers.ChoiceField(choices=["editor", "contributor"], help_text="editor: changes the tree directly.")
+    role = serializers.ChoiceField(
+        choices=["owner", "editor", "contributor"],
+        help_text="owner: co-owns the tree (approves additions, manages access); editor: changes the tree directly; "
+        "contributor: additions wait for an owner.",
+    )

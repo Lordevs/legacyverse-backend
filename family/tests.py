@@ -761,7 +761,7 @@ class ApprovalTests(APITestCase):
 
     def test_starter_is_owner_and_joiner_is_contributor(self):
         tree = self.client.get("/api/family/tree/").data
-        self.assertEqual(tree["access"], {"role": "owner", "can_approve": True, "needs_approval": False})
+        self.assertEqual(tree["access"], {"role": "owner", "can_approve": True, "needs_approval": False, "can_step_down": False})
         self.as_user(self.hina)
         tree = self.client.get("/api/family/tree/").data
         self.assertEqual(tree["access"]["role"], "contributor")
@@ -907,7 +907,7 @@ class ApprovalTests(APITestCase):
         res = self.client.patch(f"/api/family/people/{dad}/access/", {"role": "editor"}, format="json")
         self.assertEqual(res.data["code"], "no_account")
         res = self.client.patch(f"/api/family/people/{self.me.id}/access/", {"role": "contributor"}, format="json")
-        self.assertEqual(res.data["code"], "owner")
+        self.assertEqual(res.data["code"], "last_owner")  # the only owner can't step down
 
     def test_removing_the_anchor_discards_waiting_additions(self):
         self.as_user(self.ali)
@@ -992,11 +992,65 @@ class ApprovalEdgeCaseTests(APITestCase):
 
     def test_access_validation(self):
         c = self.client
-        self.assertEqual(c.patch(f"/api/family/people/{self.sister_id}/access/", {"role": "owner"}, format="json").status_code, 400)
+        self.assertEqual(c.patch(f"/api/family/people/{self.sister_id}/access/", {"role": "admin"}, format="json").status_code, 400)
         self.assertEqual(c.patch(f"/api/family/people/{self.sister_id}/access/", {}, format="json").status_code, 400)
         stranger = make_user("x@example.com", "Stranger")
         self.as_user(stranger)
         self.assertEqual(c.patch(f"/api/family/people/{self.sister_id}/access/", {"role": "editor"}, format="json").status_code, 404)
+
+    # ── co-owners ─────────────────────────────────────────────────────────
+    def access(self, pid, role):
+        return self.client.patch(f"/api/family/people/{pid}/access/", {"role": role}, format="json")
+
+    def test_owner_makes_a_co_owner_who_can_approve_and_grant(self):
+        res = self.access(self.sister_id, "owner")
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.data["tree"]["people"][self.sister_id]["access_role"], "owner")
+        self.assertTrue(res.data["tree"]["access"]["can_step_down"])
+
+        third = make_user("third@example.com", "Third")
+        third_pid = self.add(self.me.id, "brother", email="third@example.com").data["person_id"]
+        self.as_user(third)
+        rid = self.add(ensure_person(third).id, "son", fullname="Kid").data["request_id"]
+
+        self.as_user(self.hina)  # the co-owner approves, and hands out access
+        tree = self.client.get("/api/family/tree/").data
+        self.assertEqual(tree["access"]["role"], "owner")
+        self.assertTrue(tree["access"]["can_approve"])
+        self.assertEqual(self.approve(rid, self.hina).status_code, 200)
+        self.assertEqual(self.access(third_pid, "editor").status_code, 200)
+        self.assertEqual(Person.objects.get(id=third_pid).tree_role, "editor")
+
+    def test_owners_are_equal_and_the_tree_keeps_one_owner(self):
+        self.access(self.sister_id, "owner")
+        # Ali's panel still lets him manage his co-owner's access, and he can demote her.
+        tree = self.client.get("/api/family/tree/").data
+        self.assertTrue(tree["people"][self.sister_id]["permissions"]["manage_access"])
+        self.assertEqual(self.access(self.sister_id, "editor").status_code, 200)
+        self.assertFalse(self.client.get("/api/family/tree/").data["access"]["can_step_down"])
+
+        # Make her owner again; now Ali can step down himself and she stays as the one owner.
+        self.access(self.sister_id, "owner")
+        res = self.access(self.me.id, "editor")
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(Person.objects.get(id=self.me.id).tree_role, "editor")
+        self.assertEqual(res.data["tree"]["access"]["role"], "editor")
+        self.assertEqual(self.access(self.sister_id, "editor").status_code, 403)  # Ali is no longer an owner
+
+        self.as_user(self.hina)
+        res = self.access(self.hina_p.id, "contributor")
+        self.assertEqual(res.data["code"], "last_owner")
+        self.assertEqual(Person.objects.get(id=self.hina_p.id).tree_role, "owner")
+
+    def test_editor_cannot_make_owners(self):
+        self.access(self.sister_id, "editor")
+        self.as_user(self.hina)
+        self.assertEqual(self.access(self.hina_p.id, "owner").status_code, 403)
+        self.assertEqual(self.access(self.me.id, "contributor").status_code, 403)
+
+    def test_setting_the_same_role_is_a_no_op(self):
+        self.assertEqual(self.access(self.me.id, "owner").status_code, 200)
+        self.assertEqual(Person.objects.get(id=self.me.id).tree_role, "owner")
 
     def test_permission_flags_per_role(self):
         self.as_user(self.hina)
