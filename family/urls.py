@@ -1,9 +1,11 @@
 from django.urls import path
 
-from . import views
+from . import agent_views, views
 
 urlpatterns = [
     path("tree/", views.get_tree, name="family_tree"),
+    path("agent/", agent_views.agent_chat, name="family_agent"),
+    path("agent/apply/", agent_views.agent_apply, name="family_agent_apply"),
     path("people/", views.add_person, name="family_add_person"),
     path("people/match/", views.match_people, name="family_match_people"),
     path("people/<uuid:person_id>/", views.person_detail, name="family_person"),

@@ -35,11 +35,13 @@ $UV_CMD run python manage.py collectstatic --noinput
 # Restart services
 echo "Restarting services..."
 sudo systemctl restart legacyverse.service
+sudo systemctl restart legacyverse-mcp.service
 sudo systemctl restart nginx
 
 # Check service status
 echo "Checking service status..."
 sudo systemctl status legacyverse.service --no-pager
+sudo systemctl status legacyverse-mcp.service --no-pager
 sudo systemctl status nginx --no-pager
 
 echo "Deployment completed!"

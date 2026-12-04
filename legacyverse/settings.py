@@ -54,6 +54,7 @@ INSTALLED_APPS = [
     "user",
     "blog",
     "family",
+    "connectors",
 ]
 
 MIDDLEWARE = [
@@ -188,6 +189,10 @@ REST_FRAMEWORK = {
     "DEFAULT_PAGINATION_CLASS": "rest_framework.pagination.PageNumberPagination",
     "PAGE_SIZE": 20,
     "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
+    "DEFAULT_THROTTLE_RATES": {
+        "family_agent": config("FAMILY_AGENT_RATE", default="40/hour"),
+        "oauth": config("CONNECTOR_OAUTH_RATE", default="60/minute"),
+    },
 }
 
 # JWT Configuration
@@ -226,6 +231,17 @@ DEFAULT_FROM_EMAIL = config("DEFAULT_FROM_EMAIL", default="onboarding@resend.dev
 
 # Frontend URL for email links
 FRONTEND_URL = config("FRONTEND_URL", default="http://memoriva.org")
+
+# Family tree AI agent (Gemini + the family MCP server, see family/agent.py)
+GEMINI_API_KEY = config("GEMINI_API_KEY", default="")
+FAMILY_AGENT_ENABLED = config("FAMILY_AGENT_ENABLED", default=False, cast=bool)
+FAMILY_AGENT_MODEL = config("FAMILY_AGENT_MODEL", default="gemini-2.5-flash")
+FAMILY_AGENT_MCP_URL = config("FAMILY_AGENT_MCP_URL", default="http://127.0.0.1:8001/mcp")
+FAMILY_AGENT_MAX_STEPS = config("FAMILY_AGENT_MAX_STEPS", default=8, cast=int)
+
+# AI connectors (Claude, ChatGPT, Gemini...): public origin of this backend as those apps see it,
+# e.g. https://api.example.com. Falls back to the request's own origin.
+CONNECTOR_BASE_URL = config("CONNECTOR_BASE_URL", default="")
 
 # OpenAI Configuration
 OPENAI_API_KEY = config("OPENAI_API_KEY", default="")

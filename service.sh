@@ -14,6 +14,10 @@ sudo systemctl restart nginx
 sudo systemctl status legacyverse.service
 sudo systemctl status nginx
 
+# MCP server (AI agent tools)
+sudo systemctl restart legacyverse-mcp.service
+sudo journalctl -u legacyverse-mcp.service -f
+
 # View logs
 sudo journalctl -u legacyverse.service -f
 sudo tail -f /var/log/gunicorn/legacyverse_error.log

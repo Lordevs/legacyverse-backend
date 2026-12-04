@@ -28,6 +28,7 @@ urlpatterns = [
     path("admin/", admin.site.urls),
     path("api/user/", include("user.urls")),
     path("api/family/", include("family.urls")),
+    path("", include("connectors.urls")),
     path("", include("blog.urls")),
     # ── API docs ──────────────────────────────────────────────────────────────
     path("api/schema/", SpectacularAPIView.as_view(), name="schema"),

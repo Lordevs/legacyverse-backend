@@ -371,46 +371,7 @@ def person_detail(request, person_id):
         if not ser.is_valid():
             return Response(ser.errors, status=status.HTTP_400_BAD_REQUEST)
         data = ser.validated_data
-        perms = services.permissions_for(request.user, person, role)
-
-        if person.user_id:
-            # Members set their own gender and birth date here (stored on their profile);
-            # relatives may only record a member's death.
-            is_self = person.user_id == request.user.id
-            allowed = {"gender", "date_of_birth"} if is_self else (
-                {"is_deceased", "date_of_death"} if perms["mark_deceased"] else set()
-            )
-            if set(data) - allowed:
-                raise FamilyError("Only they can change their own details.", status=403, code="forbidden")
-            profile = person.user.profile
-            if "gender" in data:
-                profile.gender = data["gender"] if data["gender"] in ("male", "female", "other") else "prefer_not_to_say"
-            if "date_of_birth" in data:
-                profile.date_of_birth = data["date_of_birth"]
-            if "is_deceased" in data:
-                profile.is_deceased = data["is_deceased"]
-                if not data["is_deceased"]:
-                    profile.date_of_death = None
-            if "date_of_death" in data:
-                profile.date_of_death = data["date_of_death"]
-            profile.save()
-        else:
-            if not perms["edit"]:
-                raise FamilyError(
-                    "Only the tree owner or an editor can change this person. Ask the owner for edit access.",
-                    status=403,
-                    code="needs_editor",
-                )
-            for field in ("fullname", "gender", "date_of_birth", "is_deceased", "date_of_death", "photo"):
-                if field in data:
-                    setattr(person, field, data[field])
-            if person.is_deceased:
-                person.email = None
-            elif "email" in data:
-                person.email = (data["email"] or "").strip().lower() or None
-            if not person.is_deceased:
-                person.date_of_death = None
-            person.save()
+        services.update_person(request.user, person_id, data)
         return Response({"tree": tree_payload(request)})
     except FamilyError as exc:
         return _error(exc)

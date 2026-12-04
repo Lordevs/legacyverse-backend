@@ -846,6 +846,58 @@ def remove_person(requester, person_id):
         _cleanup(touched)
 
 
+def update_person(requester, person_id, data):
+    """
+    Edit a person's details. Members set their own gender and birth date (stored on their profile);
+    relatives may only record a member's death. People without an account are edited by the owner,
+    an editor, or whoever added them. ``data`` holds only the fields to change.
+    """
+    me = ensure_person(requester)
+    pid = _uuid(person_id)
+    tree = load_tree(me)
+    require_in_tree(tree, pid)
+    person = tree.people[pid]
+    perms = permissions_for(requester, person, role_in_tree(me, tree))
+
+    if person.user_id:
+        is_self = person.user_id == requester.id
+        allowed = {"gender", "date_of_birth"} if is_self else (
+            {"is_deceased", "date_of_death"} if perms["mark_deceased"] else set()
+        )
+        if set(data) - allowed:
+            raise FamilyError("Only they can change their own details.", status=403, code="forbidden")
+        profile = person.user.profile
+        if "gender" in data:
+            profile.gender = data["gender"] if data["gender"] in ("male", "female", "other") else "prefer_not_to_say"
+        if "date_of_birth" in data:
+            profile.date_of_birth = data["date_of_birth"]
+        if "is_deceased" in data:
+            profile.is_deceased = data["is_deceased"]
+            if not data["is_deceased"]:
+                profile.date_of_death = None
+        if "date_of_death" in data:
+            profile.date_of_death = data["date_of_death"]
+        profile.save()
+    else:
+        if not perms["edit"]:
+            raise FamilyError(
+                "Only the tree owner or an editor can change this person. Ask the owner for edit access.",
+                status=403,
+                code="needs_editor",
+            )
+        for field in ("fullname", "gender", "date_of_birth", "is_deceased", "date_of_death", "photo"):
+            if field in data:
+                setattr(person, field, data[field])
+        if person.is_deceased:
+            person.email = None
+        elif "email" in data:
+            person.email = (data["email"] or "").strip().lower() or None
+        if not person.is_deceased:
+            person.date_of_death = None
+        person.save()
+    return person
+
+
 def _uuid(value):
     try:
         return value if isinstance(value, uuid.UUID) else uuid.UUID(str(value))
