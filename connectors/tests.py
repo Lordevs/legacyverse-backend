@@ -202,13 +202,13 @@ class McpEntryPointTests(TestCase):
         self.assertIn(b"/.well-known/oauth-protected-resource/connector/mcp", headers[b"www-authenticate"])
         self.assertEqual(self.call("/connector/mcp", self.jwt)[0], 401)  # the app's own JWT is not accepted here
 
-    def test_connector_calls_apply_directly_without_remove_person(self):
+    def test_connector_calls_apply_directly_and_see_every_tool(self):
         # even if the caller claims preview mode, a connector's writes are real and the mode is ignored
         status, _, seen = self.call("/connector/mcp", self.oauth_token, extra=[(b"x-agent-mode", b"preview")])
         self.assertEqual(status, 200)
         self.assertEqual((seen["path"], seen["user"], seen["apply"], seen["external"]), ("/mcp", self.user, True, True))
-        self.assertNotIn("remove_person", seen["tools"])
-        self.assertIn("add_relative", seen["tools"])
+        for name in ("add_relative", "remove_person", "set_member_access", "list_pending_requests", "decide_request"):
+            self.assertIn(name, seen["tools"])
 
     def test_internal_path_unchanged(self):
         self.assertEqual(self.call("/mcp", self.oauth_token)[0], 401)  # connector tokens don't open the internal door
@@ -217,14 +217,91 @@ class McpEntryPointTests(TestCase):
         self.assertIn("remove_person", seen["tools"])
         self.assertTrue(self.call("/mcp", self.jwt, extra=[(b"x-agent-mode", b"apply")])[2]["apply"])
 
-    def test_external_caller_cannot_call_remove_person_directly(self):
-        from mcp.server.mcpserver.exceptions import ToolError
+    def mcp_call(self, user, name, args, external=True, apply=True):
+        """Call a tool on the MCP server as an external app (or the in-app agent) acting as ``user``."""
+        import json
 
         from family import mcp_server
 
-        tok = mcp_server.external_caller.set(True)
+        tokens = (
+            mcp_server.current_user.set(user), mcp_server.apply_mode.set(apply), mcp_server.external_caller.set(external)
+        )
         try:
-            with self.assertRaises(ToolError):
-                async_to_sync(mcp_server.mcp.call_tool)("remove_person", {"person_id": "x"})
+            result = async_to_sync(mcp_server.mcp.call_tool)(name, args)
         finally:
-            mcp_server.external_caller.reset(tok)
+            for var, tok in zip((mcp_server.current_user, mcp_server.apply_mode, mcp_server.external_caller), tokens):
+                var.reset(tok)
+        return json.loads("".join(c.text for c in result.content))
+
+    def test_external_remove_person_previews_until_confirmed(self):
+        from family import services
+        from family.models import Person
+
+        me = services.ensure_person(self.user)
+        dad, _, _ = services.add_relative(self.user, me.id, "father", {"fullname": "Karim Khan"})
+
+        res = self.mcp_call(self.user, "remove_person", {"person_id": str(dad.id)})
+        self.assertTrue(res["ok"], res)
+        self.assertFalse(res["applied"])
+        self.assertTrue(res["needs_confirm"])
+        self.assertEqual(res["summary"], "Remove Karim Khan from the tree")
+        self.assertTrue(Person.objects.filter(id=dad.id).exists())
+
+        res = self.mcp_call(self.user, "remove_person", {"person_id": str(dad.id), "confirm": True})
+        self.assertTrue(res["ok"] and res["applied"], res)
+        self.assertNotIn("needs_confirm", res)
+        self.assertFalse(Person.objects.filter(id=dad.id).exists())
+
+    def test_external_remove_person_respects_tree_permissions(self):
+        from family import services
+        from family.models import Person
+
+        me = services.ensure_person(self.user)
+        dad, _, _ = services.add_relative(self.user, me.id, "father", {"fullname": "Karim Khan"})
+        hina = make_user("hina@example.com", "Hina Khan")
+        services.add_relative(self.user, me.id, "sister", {"user_id": hina.id})
+
+        res = self.mcp_call(hina, "remove_person", {"person_id": str(dad.id), "confirm": True})
+        self.assertEqual(res["code"], "needs_editor")
+        self.assertTrue(Person.objects.filter(id=dad.id).exists())
+
+        services.set_access(self.user, services.ensure_person(hina).id, "editor")
+        res = self.mcp_call(hina, "remove_person", {"person_id": str(dad.id), "confirm": True})
+        self.assertTrue(res["ok"] and res["applied"], res)
+
+    def test_external_owner_grant_needs_confirm_but_editor_grant_does_not(self):
+        from family import services
+
+        me = services.ensure_person(self.user)
+        hina = make_user("hina@example.com", "Hina Khan")
+        services.add_relative(self.user, me.id, "sister", {"user_id": hina.id})
+        hina_p = services.ensure_person(hina)
+
+        res = self.mcp_call(self.user, "set_member_access", {"person_id": str(hina_p.id), "role": "editor"})
+        self.assertTrue(res["ok"] and res["applied"], res)
+        hina_p.refresh_from_db()
+        self.assertEqual(hina_p.tree_role, "editor")
+
+        res = self.mcp_call(self.user, "set_member_access", {"person_id": str(hina_p.id), "role": "owner"})
+        self.assertTrue(res["needs_confirm"] and not res["applied"], res)
+        hina_p.refresh_from_db()
+        self.assertEqual(hina_p.tree_role, "editor")
+
+        res = self.mcp_call(self.user, "set_member_access", {"person_id": str(hina_p.id), "role": "owner", "confirm": True})
+        self.assertTrue(res["ok"] and res["applied"], res)
+        hina_p.refresh_from_db()
+        self.assertEqual(hina_p.tree_role, "owner")
+
+    def test_in_app_agent_applies_planned_removal_without_confirm(self):
+        # The in-app plan was approved by the user in the app; replaying it must not need confirm.
+        from family import services
+        from family.models import Person
+
+        me = services.ensure_person(self.user)
+        dad, _, _ = services.add_relative(self.user, me.id, "father", {"fullname": "Karim Khan"})
+        res = self.mcp_call(self.user, "remove_person", {"person_id": str(dad.id)}, external=False, apply=False)
+        self.assertFalse(res["applied"])
+        self.assertNotIn("needs_confirm", res)
+        res = self.mcp_call(self.user, "remove_person", {"person_id": str(dad.id)}, external=False, apply=True)
+        self.assertTrue(res["applied"])
+        self.assertFalse(Person.objects.filter(id=dad.id).exists())

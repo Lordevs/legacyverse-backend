@@ -152,7 +152,12 @@ def tree_payload(request):
         claims = invite_service.pending_claims(pid for pid, p in tree.people.items() if not p.user_id)
         payload = {
             "viewer_person_id": str(me.id),
-            "access": {"role": role, "can_approve": role == "owner", "needs_approval": not services.can_edit(role)},
+            "access": {
+                "role": role,
+                "can_approve": role == "owner",
+                "needs_approval": not services.can_edit(role),
+                "can_step_down": services.can_step_down(me, real),
+            },
             "people": {
                 str(pid): _serialize_person(
                     request, person, relations.get(pid), role, claim_pending=pid in claims, pending=shown.get(pid)
@@ -671,7 +676,7 @@ def decline_request(request, request_id):
     return Response({"tree": tree_payload(request)})
 
 
-@extend_schema(tags=["Family Tree"], request=AccessSerializer, summary="Let a member edit the tree directly (owner)")
+@extend_schema(tags=["Family Tree"], request=AccessSerializer, summary="Set a member's access: owner, editor or contributor (owners only)")
 @api_view(["PATCH"])
 @permission_classes([permissions.IsAuthenticated])
 def person_access(request, person_id):

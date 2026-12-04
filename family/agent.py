@@ -36,7 +36,9 @@ from . import services
 
 logger = logging.getLogger(__name__)
 
-WRITE_TOOLS = {"add_relative", "change_relation", "update_person", "remove_person"}
+WRITE_TOOLS = {
+    "add_relative", "change_relation", "update_person", "remove_person", "decide_request", "set_member_access",
+}
 PLAN_SALT = "family-agent-plan"
 PLAN_MAX_AGE = 30 * 60
 MAX_ACTIONS = 10
@@ -97,7 +99,8 @@ How to work:
 - Plan the whole request, then call the write tools; they are previews until the user approves, so it is safe to call them. Handle one person per call. For someone who depends on a person your plan adds, give the first call save_as="name" and use "$name" as the anchor_id later.
 - If a result has code "possible_duplicate", ask the user whether it is the same person. If an error explains a problem, tell the user plainly and don't retry blindly.
 - If additions_need_owner_approval is true, say the additions will be sent to the tree owner for approval.
-- Never remove someone unless the user clearly asked.
+- Never remove someone, and never change anyone's access, unless the user clearly asked.
+- Owners can approve or decline waiting additions (list_pending_requests, then decide_request) and set a member's access with set_member_access: owner (co-owner), editor or contributor. If the user isn't an owner, say an owner has to do it.
 - When done, reply in one or two short sentences describing what you propose. The user sees your proposed actions as a checklist, so don't repeat them one by one."""
 
 
