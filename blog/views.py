@@ -270,42 +270,18 @@ class BlogViewSet(ModelViewSet):
         except ValueError:
             limit = 20
 
-        base_qs = Blog.objects.select_related("author").annotate(
-            likes_count=Count("likes", filter=Q(likes__is_liked=True), distinct=True),
-            comments_count=Count("comments", distinct=True),
-            views_count=Count("views", distinct=True),
-        )
+        # Elasticsearch ranks when it is configured (typos, tags, author names); otherwise the database does.
+        # Only public posts are searchable; authors reach their drafts through list().
+        from . import search as post_search
 
-        # Public-only for anonymous users; authors can see their drafts via list(),
-        # but search endpoint exposes only public for simplicity/security.
-        base_qs = base_qs.filter(status="public")
-
-        # Basic matching filters
-        filters = Q(title__icontains=query) | Q(content__icontains=query)
-
-        # Relevance scoring using Case/When
-        ranked_qs = (
-            base_qs.filter(filters)
-            .annotate(
-                relevance=Case(
-                    When(title__iexact=query, then=Value(100)),
-                    When(title__istartswith=query, then=Value(90)),
-                    When(title__icontains=query, then=Value(80)),
-                    When(content__icontains=query, then=Value(50)),
-                    default=Value(0),
-                    output_field=IntegerField(),
-                )
-            )
-            .order_by("-relevance", "-created_at")
-        )
-
-        results = ranked_qs[:limit]
+        results, _engine = post_search.search_posts(query, limit)
+        count = len(results)
 
         # Use list serializer for compact results
         serializer = BlogListSerializer(
             results, many=True, context={"request": request}
         )
-        return Response({"count": ranked_qs.count(), "results": serializer.data})
+        return Response({"count": count, "results": serializer.data})
 
     @action(
         detail=True, methods=["post"], permission_classes=[permissions.IsAuthenticated]
@@ -955,3 +931,44 @@ def blog_detail_by_slug(request, slug):
     blog.views_count = blog.views.count()
     serializer = BlogDetailSerializer(blog, context={"request": request})
     return Response(serializer.data)
+
+
+@extend_schema(
+    tags=["Community"],
+    summary="Search posts and people",
+    parameters=[OpenApiParameter("q", str, required=True), OpenApiParameter("limit", int)],
+)
+@api_view(["GET"])
+@permission_classes([permissions.AllowAny])
+def community_search(request):
+    """Posts and members matching ``q`` (Elasticsearch when configured, the database otherwise)."""
+    from . import search
+
+    query = request.query_params.get("q", "").strip()
+    try:
+        limit = max(1, min(int(request.query_params.get("limit", 8)), 20))
+    except ValueError:
+        limit = 8
+    if len(query) < 2:
+        return Response({"engine": "database", "users": [], "posts": []})
+
+    posts, post_engine = search.search_posts(query, limit)
+    users, user_engine = search.search_users(query, min(limit, 6))
+    people = []
+    for user in users:
+        image = getattr(getattr(user, "profile", None), "image", None)
+        people.append(
+            {
+                "id": str(user.id),
+                "name": user.fullname,
+                "username": user.username,
+                "photo": request.build_absolute_uri(image.url) if image else None,
+            }
+        )
+    return Response(
+        {
+            "engine": "elasticsearch" if "elasticsearch" in (post_engine, user_engine) else "database",
+            "users": people,
+            "posts": BlogListSerializer(posts, many=True, context={"request": request}).data,
+        }
+    )

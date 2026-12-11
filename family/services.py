@@ -4,6 +4,8 @@ and the mutations (add a relative, remove a link, remove a person).
 
 No HTTP here. Views call these functions and translate ``FamilyError`` into responses.
 """
+import re
+import unicodedata
 import uuid
 from collections import defaultdict, deque
 from contextlib import contextmanager
@@ -11,7 +13,8 @@ from dataclasses import dataclass, field
 
 from django.contrib.auth import get_user_model
 from django.db import IntegrityError, transaction
-from django.db.models import Q
+from django.db.models import F, Func, Q, Value
+from django.db.models.functions import Lower
 from django.utils import timezone
 
 from .models import AddRequest, Family, FamilyChild, Person
@@ -297,34 +300,124 @@ def is_searchable_member(user):
     )
 
 
+_FOLD = {
+    "a": "àáâãäåāăą", "c": "çćč", "d": "ď", "e": "èéêëēėęě", "i": "ìíîïīį", "l": "ł", "n": "ñńň",
+    "o": "òóôõöøōő", "r": "ř", "s": "śšş", "t": "ť", "u": "ùúûüūůűų", "y": "ýÿ", "z": "źżž",
+}
+_ACCENTED = "".join(_FOLD.values())
+_PLAIN = "".join(k * len(v) for k, v in _FOLD.items())
+
+
+def _folded(field):
+    """The column lower-cased with accents removed, so "José" matches "jose" (no DB extension needed)."""
+    return Func(Lower(F(field)), Value(_ACCENTED), Value(_PLAIN), function="translate")
+
+
+def _search_tokens(query):
+    """Lower-cased, accent-stripped search words (an email or username stays one word)."""
+    text = unicodedata.normalize("NFKD", (query or "").strip())
+    text = "".join(c for c in text if not unicodedata.combining(c)).lower()
+    return [t for t in re.split(r"\s+", text) if t]
+
+
+def _search_rank(user, query, tokens):
+    """Lower is better: exact email, exact name, name/email starts with the query, then the rest."""
+    q = query.lower()
+    name = " ".join(_search_tokens(user.fullname))
+    email = user.email.lower()
+    if email == q:
+        return 0
+    if name == " ".join(tokens):
+        return 1
+    if name.startswith(" ".join(tokens)) or email.startswith(q) or user.username.lower().startswith(q):
+        return 2
+    if all(any(part.startswith(t) for part in name.split()) for t in tokens):
+        return 3
+    return 4
+
+
 def search_members(requester, query, limit=8):
-    """Find LegacyVerse members by name, username, or exact email, flagged by tree membership."""
+    """
+    Find LegacyVerse members by name, username or email (full or partial), flagged by tree membership.
+
+    Every word typed must appear in the name, username or email, in any order and ignoring case and
+    accents ("khan ali" finds Ali Khan, "ali@ex" finds ali@example.com). Accounts with no tree person
+    yet are found too, since that person is created the first time they are added.
+    """
     query = (query or "").strip()
     if len(query) < 2:
         return []
-    qs = (
+    tokens = _search_tokens(query)
+    match = Q()
+    for token in tokens:
+        match &= Q(name_folded__contains=token) | Q(username__icontains=token) | Q(email__icontains=token)
+    candidates = list(
         User.objects.filter(is_active=True, is_staff=False, is_invited=False, is_deceased=False)
         .exclude(id=requester.id)
-        .filter(Q(fullname__icontains=query) | Q(username__icontains=query) | Q(email__iexact=query))
-        .select_related("profile", "person")
-        .order_by("fullname")[:limit]
+        .annotate(name_folded=_folded("fullname"))
+        .filter(match)
+        .select_related("profile", "person")[:200]
     )
+    candidates.sort(key=lambda u: (_search_rank(u, query, tokens), u.fullname.lower()))
+    qs = candidates[:limit]
     my_tree = load_tree(ensure_person(requester)).people
-    results = []
+    rows = []
     for user in qs:
-        person = getattr(user, "person", None)
-        in_any_tree = bool(person) and (
-            Family.objects.filter(Q(partner1=person) | Q(partner2=person)).exists()
-            or FamilyChild.objects.filter(person=person).exists()
-        )
-        results.append(
-            {
-                "user": user,
-                "in_your_tree": bool(person) and person.id in my_tree,
-                "in_another_tree": in_any_tree and not (person and person.id in my_tree),
-            }
-        )
-    return results
+        row = member_row(user, my_tree)
+        row["rank"] = _search_rank(user, query, tokens)
+        rows.append(row)
+    return rows
+
+
+def member_row(user, my_tree):
+    """A member search result: the account, their tree person (if any) and where they sit."""
+    person = getattr(user, "person", None)
+    in_any_tree = bool(person) and (
+        Family.objects.filter(Q(partner1=person) | Q(partner2=person)).exists()
+        or FamilyChild.objects.filter(person=person).exists()
+    )
+    in_mine = bool(person) and person.id in my_tree
+    return {
+        "kind": "member",
+        "rank": 0,
+        "user": user,
+        "person": person,
+        "in_your_tree": in_mine,
+        "in_another_tree": in_any_tree and not in_mine,
+    }
+
+
+def search_tree_people(requester, query, limit=8):
+    """
+    People already in the requester's tree who have no account (added by name or invite email).
+    Same matching rules as member search: every word must be in the name or email, any order, no accents.
+    """
+    query = (query or "").strip()
+    tokens = _search_tokens(query)
+    if len(query) < 2 or not tokens:
+        return []
+    me = ensure_person(requester)
+    found = []
+    for person in load_tree(me).people.values():
+        if person.user_id or person.id == me.id:
+            continue
+        name = " ".join(_search_tokens(person.fullname))
+        email = (person.email or "").lower()
+        if not all(t in name or t in email for t in tokens):
+            continue
+        if email == query.lower():
+            rank = 0
+        elif name == " ".join(tokens):
+            rank = 1
+        elif name.startswith(" ".join(tokens)) or (email and email.startswith(query.lower())):
+            rank = 2
+        elif all(any(part.startswith(t) for part in name.split()) for t in tokens):
+            rank = 3
+        else:
+            rank = 4
+        found.append((rank, name, person))
+    found.sort(key=lambda row: (row[0], row[1]))
+    return [{"person": person, "rank": rank} for rank, _, person in found[:limit]]
 
 
 def link_account(requester, person_id, user_id):

@@ -14,7 +14,7 @@ from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.response import Response
 
 from . import invites as invite_service
-from . import matching, merging
+from . import community, matching, merging, search
 from . import services
 from .models import Family, FamilyChild, Person
 from .serializers import (
@@ -123,6 +123,24 @@ def _serialize_request(request, req, role, on_canvas=True):
     }
 
 
+def serialize_join_request(request, req):
+    profile = getattr(req.requester, "profile", None)
+    return {
+        "id": str(req.id),
+        "requester": {
+            "user_id": str(req.requester_id),
+            "name": req.requester.fullname,
+            "username": req.requester.username,
+            "photo": _photo_url(request, getattr(profile, "image", None)),
+        },
+        "anchor_id": str(req.anchor_id),
+        "anchor_name": req.anchor.display_name,
+        "relation": req.relation,
+        "message": req.message,
+        "created_at": req.created_at,
+    }
+
+
 def tree_payload(request):
     me = services.ensure_person(request.user)
     real = services.load_tree(me)
@@ -145,6 +163,12 @@ def tree_payload(request):
             "pending_requests": [
                 _serialize_request(request, r, role, on_canvas=r.target_id in shown) for r in requests
             ],
+            "visibility": community.visibility_payload(real),
+            "join_requests": (
+                [serialize_join_request(request, r) for r in community.pending_join_requests(real)]
+                if role == "owner"
+                else []
+            ),
         }
     return payload
 
@@ -464,22 +488,61 @@ def family_child(request, family_id, person_id):
 @api_view(["GET"])
 @permission_classes([permissions.IsAuthenticated])
 def search_members(request):
-    results = services.search_members(request.user, request.query_params.get("q", ""))
+    """
+    Members (accounts) and people already in your tree who have no account, best match first.
+    Tree people come back as ``kind: "person"`` with ``has_account: false``. Every row says who owns
+    the tree it sits in (``tree_owners``), so you can tell which family a result belongs to.
+    """
+    rows = search.search(request.user, request.query_params.get("q", ""))
     return Response(
         {
-            "results": [
-                {
-                    "user_id": str(r["user"].id),
-                    "name": r["user"].fullname,
-                    "username": r["user"].username,
-                    "photo": _photo_url(request, getattr(getattr(r["user"], "profile", None), "image", None)),
-                    "in_your_tree": r["in_your_tree"],
-                    "in_another_tree": r["in_another_tree"],
-                }
-                for r in results
-            ]
+            "engine": rows[0]["engine"] if rows else ("elasticsearch" if search.enabled() else "database"),
+            "results": [_serialize_search_row(request, r) for r in rows],
         }
     )
+
+
+def _serialize_search_row(request, row):
+    if row["kind"] == "member":
+        user = row["user"]
+        person = row["person"]
+        out = {
+            "kind": "member",
+            "user_id": str(user.id),
+            "person_id": str(person.id) if person else None,
+            "has_account": True,
+            "name": user.fullname,
+            "username": user.username,
+            "photo": _photo_url(request, getattr(getattr(user, "profile", None), "image", None)),
+        }
+    else:
+        person = row["person"]
+        out = {
+            "kind": "person",
+            "user_id": None,
+            "person_id": str(person.id),
+            "has_account": False,
+            "name": person.fullname,
+            "username": None,
+            "photo": _photo_url(request, person.photo if person.photo else None),
+            "is_deceased": person.is_deceased,
+        }
+    out.update(
+        in_your_tree=row["in_your_tree"],
+        in_another_tree=row["in_another_tree"],
+        relation_to_viewer=row.get("relation_to_viewer"),
+        tree_owners=[
+            {
+                "user_id": str(o.id),
+                "name": o.fullname,
+                "username": o.username,
+                "photo": _photo_url(request, getattr(getattr(o, "profile", None), "image", None)),
+                "is_you": o.id == request.user.id,
+            }
+            for o in row.get("owners", [])
+        ],
+    )
+    return out
 
 
 @extend_schema(tags=["Family Tree"], request=LinkAccountSerializer, summary="Link a member's account to someone in the tree")

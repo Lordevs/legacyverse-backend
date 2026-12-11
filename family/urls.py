@@ -1,9 +1,15 @@
 from django.urls import path
 
-from . import agent_views, views
+from . import agent_views, community_views, views
 
 urlpatterns = [
     path("tree/", views.get_tree, name="family_tree"),
+    path("tree/visibility/", community_views.tree_visibility, name="family_tree_visibility"),
+    path("profile/<str:username>/", community_views.profile_tree, name="family_profile_tree"),
+    path("profile/<str:username>/preview/", community_views.profile_tree_preview, name="family_profile_preview"),
+    path("join-requests/", community_views.create_join_request, name="family_join_request"),
+    path("join-requests/<uuid:request_id>/approve/", community_views.approve_join_request, name="family_join_approve"),
+    path("join-requests/<uuid:request_id>/decline/", community_views.decline_join_request, name="family_join_decline"),
     path("agent/", agent_views.agent_chat, name="family_agent"),
     path("agent/apply/", agent_views.agent_apply, name="family_agent_apply"),
     path("people/", views.add_person, name="family_add_person"),

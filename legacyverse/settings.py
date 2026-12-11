@@ -289,3 +289,12 @@ SPECTACULAR_SETTINGS = {
     ],
 }
 
+
+
+# ── Search (Elasticsearch) ────────────────────────────────────────────────────
+# Leave ELASTICSEARCH_URL empty to search with the database instead (same results, fewer typo/variant matches).
+ELASTICSEARCH_URL = config("ELASTICSEARCH_URL", default="")
+ELASTICSEARCH_API_KEY = config("ELASTICSEARCH_API_KEY", default="")
+ELASTICSEARCH_INDEX = config("ELASTICSEARCH_INDEX", default="legacyverse_people")
+ELASTICSEARCH_POSTS_INDEX = config("ELASTICSEARCH_POSTS_INDEX", default="legacyverse_posts")
+ELASTICSEARCH_TIMEOUT = config("ELASTICSEARCH_TIMEOUT", default=3, cast=int)

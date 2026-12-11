@@ -59,6 +59,12 @@ class Person(models.Model):
     # Created by a contributor's request and not in the tree until the owner approves it.
     is_pending = models.BooleanField(default=False)
 
+    # Tree visibility, set by the owner and stored on every account holder in the tree. Private
+    # (False) is the default; a tree is public when any member's flag is true. Public trees can be
+    # previewed from a member's profile. ``tree_terms_accepted_at`` records the owner's consent.
+    tree_is_public = models.BooleanField(default=False)
+    tree_terms_accepted_at = models.DateTimeField(null=True, blank=True)
+
     created_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.SET_NULL,
@@ -298,3 +304,35 @@ class AddRequest(models.Model):
 
     def __str__(self):
         return f"{self.requested_by} adds {self.target} as {self.relation} ({self.status})"
+
+
+class JoinRequest(models.Model):
+    """
+    Someone asks a tree's owners to let them in ("I'm <anchor>'s <relation>"). Approving places the
+    requester in the tree through the normal add-relative flow, so every placement rule still applies.
+    """
+
+    STATUSES = [("pending", "Pending"), ("approved", "Approved"), ("declined", "Declined")]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    requester = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="family_join_requests")
+    anchor = models.ForeignKey(Person, on_delete=models.CASCADE, related_name="join_requests")
+    relation = models.CharField(max_length=12, help_text="How the requester relates to the anchor.")
+    message = models.CharField(max_length=500, blank=True)
+    status = models.CharField(max_length=10, choices=STATUSES, default="pending")
+    decided_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    decided_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["created_at"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["requester", "anchor"], condition=Q(status="pending"), name="join_request_one_pending"
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.requester} asks to join as {self.relation} of {self.anchor} ({self.status})"

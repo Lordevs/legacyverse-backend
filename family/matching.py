@@ -13,7 +13,7 @@ from django.contrib.auth import get_user_model
 from django.db.models import Q
 
 from .models import DismissedMatch, Family, FamilyChild
-from .services import RELATIONS, ensure_person, is_searchable_member, load_tree, person_details
+from .services import RELATIONS, _folded, ensure_person, is_searchable_member, load_tree, person_details
 
 User = get_user_model()
 
@@ -34,6 +34,8 @@ def _skeleton(token):
     t = token.rstrip("h") if len(token) > 3 else token
     t = t.replace("ph", "f").replace("ou", "u").replace("ee", "i")
     head, tail = t[:1], re.sub(r"[aeiouy]", "", t[1:])
+    if head in "aeiou":  # Omar/Umar/Imran-style variants differ only in the opening vowel
+        head = "a"
     return re.sub(r"(.)\1+", r"\1", head + tail)
 
 
@@ -167,16 +169,17 @@ def match_people(requester, *, fullname="", anchor_id=None, relation=None, date_
 
 
 def _member_matches(requester, query, tree):
-    first = query["tokens"][0] if query["tokens"] else None
     lookup = Q()
-    if first and len(first) >= 2:
-        lookup |= Q(fullname__icontains=first)
+    for token in query["tokens"]:  # any word, so a misspelt first name still finds the right surname
+        if len(token) >= 2:
+            lookup |= Q(name_folded__contains=token)
     if query["email"]:
         lookup |= Q(email__iexact=query["email"])
     if not lookup:
         return []
     users = (
-        User.objects.filter(lookup, is_active=True, is_staff=False, is_invited=False, is_deceased=False)
+        User.objects.annotate(name_folded=_folded("fullname"))
+        .filter(lookup, is_active=True, is_staff=False, is_invited=False, is_deceased=False)
         .exclude(id=requester.id)
         .select_related("profile", "person")[:50]
     )

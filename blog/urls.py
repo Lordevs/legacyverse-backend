@@ -40,6 +40,9 @@ urlpatterns = [
     # SEO-friendly blog URLs
     path('api/blog/<slug:slug>/', views.blog_detail_by_slug, name='blog-detail-slug'),
 
+    # Community search: posts and people
+    path('api/community/search/', views.community_search, name='community-search'),
+
     # Search endpoint
     path('api/blogs/search/', views.BlogViewSet.as_view({'get': 'search'}), name='blog-search'),
 ]

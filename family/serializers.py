@@ -1,7 +1,24 @@
+import datetime
+
 from rest_framework import serializers
 
 from .models import Family, FamilyChild, Person
 from .services import RELATIONS
+
+
+def _birth_year_field():
+    return serializers.IntegerField(
+        required=False, allow_null=True, min_value=1000, max_value=datetime.date.today().year,
+        help_text="Year of birth only. Stored as 1 January of that year; the app shows just the year.",
+    )
+
+
+def _fold_birth_year(attrs):
+    """A birth year stands in for a full date of birth (January 1st), which is never asked for."""
+    year = attrs.pop("birth_year", None)
+    if year and not attrs.get("date_of_birth"):
+        attrs["date_of_birth"] = datetime.date(year, 1, 1)
+    return attrs
 
 
 class AddRelativeSerializer(serializers.Serializer):
@@ -17,6 +34,7 @@ class AddRelativeSerializer(serializers.Serializer):
     )
     gender = serializers.ChoiceField(choices=Person.GENDER_CHOICES, required=False)
     date_of_birth = serializers.DateField(required=False, allow_null=True)
+    birth_year = _birth_year_field()
     is_deceased = serializers.BooleanField(required=False, default=False)
     date_of_death = serializers.DateField(required=False, allow_null=True)
     photo = serializers.ImageField(required=False, allow_null=True)
@@ -34,17 +52,21 @@ class AddRelativeSerializer(serializers.Serializer):
     def validate(self, attrs):
         if not attrs.get("person_id") and not attrs.get("user_id") and not attrs.get("email") and not (attrs.get("fullname") or "").strip():
             raise serializers.ValidationError({"fullname": "Enter a name or an email."})
-        return attrs
+        return _fold_birth_year(attrs)
 
 
 class EditPersonSerializer(serializers.Serializer):
     fullname = serializers.CharField(required=False, max_length=255)
     gender = serializers.ChoiceField(choices=Person.GENDER_CHOICES, required=False)
     date_of_birth = serializers.DateField(required=False, allow_null=True)
+    birth_year = _birth_year_field()
     is_deceased = serializers.BooleanField(required=False)
     date_of_death = serializers.DateField(required=False, allow_null=True)
     photo = serializers.ImageField(required=False, allow_null=True)
     email = serializers.EmailField(required=False, allow_blank=True, allow_null=True)
+
+    def validate(self, attrs):
+        return _fold_birth_year(attrs)
 
 
 class StorySerializer(serializers.Serializer):
@@ -91,9 +113,13 @@ class MatchSerializer(serializers.Serializer):
     relation = serializers.ChoiceField(choices=sorted(RELATIONS), required=False)
     gender = serializers.ChoiceField(choices=Person.GENDER_CHOICES, required=False)
     date_of_birth = serializers.DateField(required=False, allow_null=True)
+    birth_year = _birth_year_field()
     email = serializers.EmailField(required=False, allow_blank=True)
     is_deceased = serializers.BooleanField(required=False, allow_null=True, default=None)
     include_members = serializers.BooleanField(required=False, default=True)
+
+    def validate(self, attrs):
+        return _fold_birth_year(attrs)
 
 
 class MergeSerializer(serializers.Serializer):
@@ -107,3 +133,14 @@ class MergeSerializer(serializers.Serializer):
 
 class AccessSerializer(serializers.Serializer):
     role = serializers.ChoiceField(choices=["editor", "contributor"], help_text="editor: changes the tree directly.")
+
+
+class VisibilitySerializer(serializers.Serializer):
+    is_public = serializers.BooleanField()
+    accept_terms = serializers.BooleanField(required=False, default=False)
+
+
+class JoinRequestSerializer(serializers.Serializer):
+    username = serializers.CharField(max_length=150)
+    relation = serializers.ChoiceField(choices=sorted(RELATIONS), help_text="How you relate to them.")
+    message = serializers.CharField(required=False, allow_blank=True, max_length=500)
