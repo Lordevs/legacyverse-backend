@@ -1,7 +1,9 @@
 # Family-tree MCP server for the AI agent. Install once on the server:
 #   sudo cp deploy/legacyverse-mcp.service /etc/systemd/system/
 #   sudo systemctl daemon-reload && sudo systemctl enable --now legacyverse-mcp.service
-# Listens on 127.0.0.1:8001 only (never expose it through nginx); the Django agent endpoint is its client.
+# Listens on 127.0.0.1:8001 only. nginx forwards just /connector/mcp to it (OAuth-token-protected, for
+# external AI apps; see deploy/nginx-connector.conf). Never proxy /mcp: that is the in-app endpoint,
+# whose only client is the Django agent endpoint.
 [Unit]
 Description=LegacyVerse family MCP server
 After=network.target postgresql.service
