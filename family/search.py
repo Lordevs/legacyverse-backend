@@ -373,6 +373,10 @@ def search(requester, query, limit=8):
             log.warning("Elasticsearch search failed; falling back to the database", exc_info=True)
     if rows is None:
         rows, engine = _database_rows(requester, query, limit), "database"
+    invited = services.find_invited_by_email(query)
+    if invited and invited.id != requester.id and not any(r["user"] and r["user"].id == invited.id for r in rows):
+        rows.insert(0, services.member_row(invited, tree.people))
+        rows = rows[:limit]
     rows = _attach_owners_and_relations(rows, requester, me, tree)
     for row in rows:
         row["engine"] = engine

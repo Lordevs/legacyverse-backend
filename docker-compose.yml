@@ -1,9 +1,12 @@
-# Local Elasticsearch for member / family-tree search.  `docker compose up -d elasticsearch`
-# Then set ELASTICSEARCH_URL=http://localhost:9200 in .env and run `python manage.py search_reindex`.
+# Elasticsearch for member / family-tree search, bound to localhost only (dev and the VPS).
+# Set ELASTICSEARCH_URL=http://localhost:9200 in .env; deploy.sh then starts it and runs
+# `manage.py search_reindex --keep`.  Run `search_reindex` (no flag) once to build the index from scratch.
+# For a hosted cluster instead, set ELASTICSEARCH_URL / ELASTICSEARCH_API_KEY and skip this file.
 services:
   elasticsearch:
     image: docker.elastic.co/elasticsearch/elasticsearch:8.15.3
     container_name: legacyverse-es
+    restart: unless-stopped
     environment:
       - discovery.type=single-node
       - xpack.security.enabled=false

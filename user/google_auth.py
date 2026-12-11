@@ -63,6 +63,12 @@ def google_authenticate_and_respond(id_token_str):
         if created:
             user.is_verified = True
             user.save()
+        elif user.is_invited or not user.is_verified:
+            # Someone invited by email who now signs in with Google becomes a full member
+            # (Google has verified the address). Without this they stay hidden from search.
+            user.is_invited = False
+            user.is_verified = True
+            user.save(update_fields=["is_invited", "is_verified", "updated_at"])
         refresh = RefreshToken.for_user(user)
         from .serializers import UserSerializer
         return Response({

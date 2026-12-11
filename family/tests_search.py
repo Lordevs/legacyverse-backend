@@ -62,6 +62,22 @@ class MemberSearchTests(APITestCase):
     def names(self, q):
         return [r["name"] for r in self.search(q)]
 
+    # ── invited placeholders: exact email only ──────────────────────────────
+    def test_invited_account_found_only_by_exact_email(self):
+        make_user("shambhu@example.com", "Shambhu Nath", is_invited=True)
+        for q in ("shambhu@example.com", "  Shambhu@Example.com "):
+            rows = self.search(q)
+            self.assertEqual([r["name"] for r in rows], ["Shambhu Nath"], q)
+            self.assertEqual(rows[0]["kind"], "member")
+        for q in ("Shambhu", "shambhu@exa", "shambhu nath", "shambhu@example"):
+            self.assertNotIn("Shambhu Nath", self.names(q), q)
+
+    def test_exact_email_ignores_staff_and_inactive_invited(self):
+        make_user("staff@example.com", "Staff Inv", is_invited=True, is_staff=True)
+        make_user("off@example.com", "Off Inv", is_invited=True, is_active=False)
+        self.assertEqual(self.search("staff@example.com"), [])
+        self.assertEqual(self.search("off@example.com"), [])
+
     # ── by name ────────────────────────────────────────────────────────────
     def test_full_name_any_case(self):
         for q in ("Ali Khan", "ali khan", "ALI KHAN", "  ali khan  "):

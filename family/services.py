@@ -310,6 +310,32 @@ def is_searchable_member(user):
     )
 
 
+def find_invited_by_email(query):
+    """
+    The invited-but-not-yet-registered account whose email is exactly ``query``, else None.
+
+    Invited placeholders stay out of name and partial searches; only someone who types the complete
+    email (so already knows it) can find one. Signing up with that email later claims the same account.
+    """
+    email = (query or "").strip().lower()
+    if "@" not in email:
+        return None
+    return (
+        User.objects.filter(
+            email__iexact=email, is_invited=True, is_active=True, is_staff=False, is_deceased=False
+        )
+        .select_related("profile", "person")
+        .first()
+    )
+
+
+def is_addable_member(user):
+    """Searchable members, plus invited accounts (reachable only by their exact email)."""
+    return is_searchable_member(user) or bool(
+        user.is_active and not user.is_staff and not user.is_deceased and getattr(user, "is_invited", False)
+    )
+
+
 _FOLD = {
     "a": "àáâãäåāăą", "c": "çćč", "d": "ď", "e": "èéêëēėęě", "i": "ìíîïīį", "l": "ł", "n": "ñńň",
     "o": "òóôõöøōő", "r": "ř", "s": "śšş", "t": "ť", "u": "ùúûüūůűų", "y": "ýÿ", "z": "źżž",
@@ -447,7 +473,7 @@ def link_account(requester, person_id, user_id):
         if person.is_deceased:
             raise FamilyError("Someone who has passed away can't be linked to an account.", code="deceased")
         user = User.objects.filter(id=user_id).select_related("profile").first()
-        if not user or not is_searchable_member(user):
+        if not user or not is_addable_member(user):
             raise FamilyError("That account wasn't found.", status=404, code="no_account")
         existing = Person.objects.filter(user=user).first()
         if existing:
@@ -533,7 +559,7 @@ def _resolve_target(requester, data, tree):
     user_id = data.get("user_id")
     if user_id:
         user = User.objects.filter(id=user_id, is_active=True).select_related("profile").first()
-        if not user or not is_searchable_member(user):
+        if not user or not is_addable_member(user):
             raise FamilyError("That account wasn't found.", status=404, code="no_account")
         if user.id == requester.id:
             raise FamilyError("You can't add yourself as your own relative.")
